@@ -10,3 +10,46 @@
 .peer-unknown > box > list .subtitle {
     color: @warning_color;
 }
+
+.arrangement-tile {
+    padding: 4px;
+    border: 3px solid alpha(currentColor, 0.2);
+    border-radius: 10px;
+    background-color: @card_bg_color;
+    background-image: linear-gradient(@window_bg_color, @window_bg_color);
+    background-clip: padding-box;
+}
+
+.arrangement-tile.this-device {
+    background-image: linear-gradient(alpha(@accent_bg_color, 0.15), alpha(@accent_bg_color, 0.15));
+}
+
+.arrangement-tile.inactive > box {
+    opacity: 0.55;
+}
+
+.arrangement-tile:focus-visible {
+    outline: 2px solid alpha(@accent_bg_color, 0.6);
+    outline-offset: 1px;
+}
+
+.arrangement-tile.dragging {
+    border-color: @accent_bg_color;
+    box-shadow: 0 3px 10px alpha(black, 0.35);
+}
+
+/* sides that the cursor can cross */
+.arrangement-tile.linked-left { border-left-color: @accent_bg_color; }
+.arrangement-tile.linked-right { border-right-color: @accent_bg_color; }
+.arrangement-tile.linked-top { border-top-color: @accent_bg_color; }
+.arrangement-tile.linked-bottom { border-bottom-color: @accent_bg_color; }
+
+.arrangement-slot {
+    border: 2px dashed alpha(currentColor, 0.15);
+    border-radius: 10px;
+}
+
+.arrangement-slot.drop-target {
+    border-color: @accent_bg_color;
+    background-color: alpha(@accent_bg_color, 0.2);
+}

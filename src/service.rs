@@ -328,6 +328,10 @@ impl Service {
                 self.update_pos(handle, pos);
                 self.save_config();
             }
+            FrontendRequest::UpdatePositions(positions) => {
+                self.update_positions(positions);
+                self.save_config();
+            }
             FrontendRequest::ResolveDns(handle) => self.resolve(handle),
             FrontendRequest::Sync => self.sync_frontend(),
             FrontendRequest::RemoveAuthorizedKey(key) => {
@@ -756,6 +760,29 @@ impl Service {
             self.activate_client(handle);
         }
         self.broadcast_client(handle);
+    }
+
+    fn update_positions(&mut self, positions: Vec<(ClientHandle, Position)>) {
+        // Free all edges before occupying any of them, so that clients can
+        // take each other's place.
+        let moved = self.client_manager.set_positions(positions);
+        for &handle in &moved {
+            self.client_manager.deactivate_client(handle);
+            self.capture.destroy(handle);
+        }
+        for handle in moved {
+            let Some(pos) = self.client_manager.get_pos(handle) else {
+                continue;
+            };
+            // only if the request did not account for a client at this edge
+            if let Some(other) = self.client_manager.client_at(pos) {
+                self.deactivate_client(other);
+            }
+            self.client_manager.activate_client(handle);
+            self.capture.create(handle, pos, CaptureType::Default);
+        }
+        // one event, so that frontends never see a half finished exchange
+        self.enumerate();
     }
 
     fn update_enter_hook(&mut self, handle: ClientHandle, enter_hook: Option<String>) {

@@ -297,6 +297,9 @@ pub enum FrontendRequest {
     UpdatePort(ClientHandle, u16),
     /// update position
     UpdatePosition(ClientHandle, Position),
+    /// update the positions of several clients at once, e.g. to exchange two
+    /// active clients without deactivating either
+    UpdatePositions(Vec<(ClientHandle, Position)>),
     /// update fix-ips
     UpdateFixIps(ClientHandle, Vec<IpAddr>),
     /// request reenabling input capture

@@ -235,6 +235,21 @@ impl ClientManager {
         }
     }
 
+    /// update the positions of several clients
+    /// returns the clients that require a change in capture position, each once
+    pub(crate) fn set_positions(
+        &self,
+        positions: Vec<(ClientHandle, Position)>,
+    ) -> Vec<ClientHandle> {
+        let mut moved = vec![];
+        for (handle, pos) in positions {
+            if self.set_pos(handle, pos) && !moved.contains(&handle) {
+                moved.push(handle);
+            }
+        }
+        moved
+    }
+
     /// update the enter hook command of the client
     pub(crate) fn set_enter_hook(&self, handle: ClientHandle, enter_hook: Option<String>) {
         if let Some((c, _s)) = self.clients.borrow_mut().get_mut(&handle) {
@@ -370,5 +385,45 @@ impl ClientManager {
             .get(&handle)
             .map(|(_, s)| s.alive)
             .unwrap_or(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn client(manager: &ClientManager, pos: Position, active: bool) -> ClientHandle {
+        let handle = manager.add_client();
+        manager.set_pos(handle, pos);
+        if active {
+            manager.activate_client(handle);
+        }
+        handle
+    }
+
+    #[test]
+    fn set_positions_exchanges_active_clients() {
+        let manager = ClientManager::default();
+        let a = client(&manager, Position::Left, true);
+        let b = client(&manager, Position::Right, true);
+        let moved = manager.set_positions(vec![(b, Position::Left), (a, Position::Right)]);
+        assert_eq!(moved, [b, a]);
+        assert_eq!(manager.client_at(Position::Left), Some(b));
+        assert_eq!(manager.client_at(Position::Right), Some(a));
+    }
+
+    #[test]
+    fn set_positions_only_reports_clients_that_need_a_new_capture() {
+        let manager = ClientManager::default();
+        let active = client(&manager, Position::Left, true);
+        let inactive = client(&manager, Position::Right, false);
+        let unknown = inactive + 1;
+        let moved = manager.set_positions(vec![
+            (inactive, Position::Top),
+            (unknown, Position::Bottom),
+            (active, Position::Left),
+        ]);
+        assert!(moved.is_empty());
+        assert_eq!(manager.get_pos(inactive), Some(Position::Top));
     }
 }
