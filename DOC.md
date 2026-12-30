@@ -154,14 +154,36 @@ return crossings from an incoming connection. Leaving the right edge 10% from
 the bottom enters the left edge 10% from the bottom. Top/bottom transitions
 preserve relative width. Resolution and desktop origin can differ.
 
-Each device uses the bounding extent of its whole desktop, in its native cursor
-coordinate system (Windows physical desktop pixels, with the capture thread
+On Windows, a client is attached to one monitor and the fraction refers to the
+edge of that monitor. With "use all monitors", and always on macOS, it refers to
+the bounding extent of the whole desktop. Both use the native cursor coordinate
+system (Windows physical desktop pixels, with the capture thread
 per-monitor DPI aware so scaled displays match the hook coordinates; macOS
 logical coordinates).
 The coordinate is measured from the top or left and quantized to a u16. Entry
 is inset from the edge to prevent an immediate return crossing. For irregular
 multi-monitor layouts, a fraction falling into a gap selects the nearest real
 segment of the destination's outer edge. Exact corner positions are inset too.
+
+### Monitors (Windows)
+
+- `input_event::edge` holds the rules, shared by capture, daemon and GTK. An edge
+  of a monitor is free if no other monitor touches any part of it. Only free
+  edges lead to clients.
+- A client is attached to a monitor by id, to all of them (`"all"`), or to the
+  automatic choice: the primary monitor if its edge is free, otherwise the
+  outermost monitor with a free edge. The automatic choice also stands in for a
+  monitor that is missing or whose edge is no longer free.
+- When several clients match a crossing, the one attached to exactly that monitor
+  wins, then one standing in, then one attached to the whole desktop.
+- The id is the device interface path of the monitor. It survives restarts, but
+  changes when the monitor is plugged into a different output.
+- One client can be active per edge of a monitor. A client of a missing monitor
+  stays active without turning off the one whose edge it falls back to.
+- Peers only exchange the side, not the monitor. A peer that enters is placed at
+  the monitor of the client for the same device, or else at the automatic choice.
+
+### Wire format
 
 The input protocol crate is version 0.4.0. Enter and Leave retain their original
 wire prefix and optionally append a presence byte (1) and a network-order u16
@@ -176,7 +198,9 @@ Manual verification (not yet performed): on a Windows/macOS pair, test both
 control directions and all four edges at 10%, 50%, and 90%; move along the remote
 edge before returning and verify the return uses the new fraction. Repeat with
 different resolutions, scaling settings, negative monitor origins, monitor
-reconfiguration, and gaps. Verify continued movement after handoff retries,
+reconfiguration, and gaps. On Windows with several monitors, also attach clients
+to each free edge, including edges that are not the outermost ones, and unplug
+the monitor of a client. Verify continued movement after handoff retries,
 legacy-peer operation, and that held keys release on disconnect/release bind.
 
 Tracked in [fork issue #17](https://github.com/NickReardon/lan-mouse/issues/17).

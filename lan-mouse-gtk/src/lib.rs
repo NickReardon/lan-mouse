@@ -481,6 +481,7 @@ fn build_ui(
                     FrontendEvent::NoSuchClient(_) => {}
                     FrontendEvent::Error(e) => window.show_toast(e.as_str()),
                     FrontendEvent::Enumerate(clients) => window.update_client_list(clients),
+                    FrontendEvent::Monitors(monitors) => window.set_monitors(monitors),
                     FrontendEvent::PortChanged(port, msg) => window.update_port(port, msg),
                     FrontendEvent::CaptureStatus(s) => window.set_capture(s.into()),
                     FrontendEvent::EmulationStatus(s) => window.set_emulation(s.into()),

@@ -66,7 +66,7 @@ use input_event::{Event, KeyboardEvent, PointerEvent};
 use crate::{CaptureError, CaptureEvent};
 
 use super::{
-    Capture, Position,
+    Capture, Position, ScreenEdge,
     error::{LayerShellCaptureCreationError, WaylandBindError},
 };
 
@@ -612,19 +612,19 @@ impl Inner {
 
 #[async_trait]
 impl Capture for LayerShellInputCapture {
-    async fn create(&mut self, pos: Position) -> Result<(), CaptureError> {
-        self.add_client(pos);
+    async fn create(&mut self, edge: ScreenEdge) -> Result<(), CaptureError> {
+        self.add_client(edge.pos);
         let inner = self.0.get_mut();
         Ok(inner.flush_events()?)
     }
 
-    async fn destroy(&mut self, pos: Position) -> Result<(), CaptureError> {
-        self.delete_client(pos);
+    async fn destroy(&mut self, edge: ScreenEdge) -> Result<(), CaptureError> {
+        self.delete_client(edge.pos);
         let inner = self.0.get_mut();
         Ok(inner.flush_events()?)
     }
 
-    async fn release_at(&mut self, _pos: Position, _fraction: u16) -> Result<(), CaptureError> {
+    async fn release_at(&mut self, _edge: ScreenEdge, _fraction: u16) -> Result<(), CaptureError> {
         self.release().await
     }
 
@@ -641,11 +641,11 @@ impl Capture for LayerShellInputCapture {
 }
 
 impl Stream for LayerShellInputCapture {
-    type Item = Result<(Position, CaptureEvent), CaptureError>;
+    type Item = Result<(ScreenEdge, CaptureEvent), CaptureError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        if let Some(event) = self.0.get_mut().state.pending_events.pop_front() {
-            return Poll::Ready(Some(Ok(event)));
+        if let Some((pos, event)) = self.0.get_mut().state.pending_events.pop_front() {
+            return Poll::Ready(Some(Ok((pos.into(), event))));
         }
 
         loop {
@@ -680,7 +680,7 @@ impl Stream for LayerShellInputCapture {
 
             // if an event has been queued during dispatch_events() we return it
             match guard.get_inner_mut().state.pending_events.pop_front() {
-                Some(event) => return Poll::Ready(Some(Ok(event))),
+                Some((pos, event)) => return Poll::Ready(Some(Ok((pos.into(), event)))),
                 None => continue,
             }
         }

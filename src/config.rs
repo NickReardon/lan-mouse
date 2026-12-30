@@ -17,7 +17,7 @@ use toml;
 use toml_edit::{self, DocumentMut};
 
 use lan_mouse_cli::CliArgs;
-use lan_mouse_ipc::{DEFAULT_PORT, Position};
+use lan_mouse_ipc::{DEFAULT_PORT, MonitorChoice, Position};
 
 use input_event::scancode::{
     self,
@@ -78,6 +78,8 @@ struct TomlClient {
     ips: Option<Vec<IpAddr>>,
     port: Option<u16>,
     position: Option<Position>,
+    /// id of a monitor or [`ALL_MONITORS`]
+    monitor: Option<String>,
     activate_on_startup: Option<bool>,
     enter_hook: Option<String>,
     leave_hook: Option<String>,
@@ -287,6 +289,7 @@ pub struct ConfigClient {
     pub hostname: Option<String>,
     pub port: u16,
     pub pos: Position,
+    pub monitor: MonitorChoice,
     pub active: bool,
     pub enter_hook: Option<String>,
     pub leave_hook: Option<String>,
@@ -307,6 +310,17 @@ fn config_fingerprint(fingerprint: Option<String>) -> Option<String> {
     })
 }
 
+/// Value of `monitor` for clients at the edge of the whole desktop.
+const ALL_MONITORS: &str = "all";
+
+fn config_monitor(monitor: Option<String>) -> MonitorChoice {
+    match monitor {
+        None => MonitorChoice::Auto,
+        Some(monitor) if monitor == ALL_MONITORS => MonitorChoice::Desktop,
+        Some(monitor) => MonitorChoice::Monitor(monitor),
+    }
+}
+
 impl From<TomlClient> for ConfigClient {
     fn from(toml: TomlClient) -> Self {
         let active = toml.activate_on_startup.unwrap_or(false);
@@ -316,12 +330,14 @@ impl From<TomlClient> for ConfigClient {
         let ips = HashSet::from_iter(toml.ips.into_iter().flatten());
         let port = toml.port.unwrap_or(DEFAULT_PORT);
         let pos = toml.position.unwrap_or_default();
+        let monitor = config_monitor(toml.monitor);
         let fingerprint = config_fingerprint(toml.fingerprint);
         Self {
             ips,
             hostname,
             port,
             pos,
+            monitor,
             active,
             enter_hook,
             leave_hook,
@@ -343,6 +359,11 @@ impl From<ConfigClient> for TomlClient {
             Some(client.port)
         };
         let position = Some(client.pos);
+        let monitor = match client.monitor {
+            MonitorChoice::Auto => None,
+            MonitorChoice::Desktop => Some(ALL_MONITORS.into()),
+            MonitorChoice::Monitor(id) => Some(id),
+        };
         let activate_on_startup = if client.active { Some(true) } else { None };
         let enter_hook = client.enter_hook;
         let leave_hook = client.leave_hook;
@@ -353,6 +374,7 @@ impl From<ConfigClient> for TomlClient {
             ips,
             port,
             position,
+            monitor,
             activate_on_startup,
             enter_hook,
             leave_hook,

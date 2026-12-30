@@ -16,11 +16,11 @@ pub async fn run(config: Config, _args: TestCaptureArgs) -> Result<(), InputCapt
     loop {
         let mut input_capture = InputCapture::new(backend, Arc::new(Mutex::new(None))).await?;
         log::info!("creating clients");
-        input_capture.create(0, Position::Left).await?;
-        input_capture.create(4, Position::Left).await?;
-        input_capture.create(1, Position::Right).await?;
-        input_capture.create(2, Position::Top).await?;
-        input_capture.create(3, Position::Bottom).await?;
+        input_capture.create(0, Position::Left.into()).await?;
+        input_capture.create(4, Position::Left.into()).await?;
+        input_capture.create(1, Position::Right.into()).await?;
+        input_capture.create(2, Position::Top.into()).await?;
+        input_capture.create(3, Position::Bottom.into()).await?;
         if let Err(e) = do_capture(&mut input_capture).await {
             log::warn!("{e} - recreating capture");
         }

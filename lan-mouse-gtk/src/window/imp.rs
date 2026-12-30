@@ -216,6 +216,7 @@ impl ObjectImpl for Window {
         let obj = self.obj();
         obj.setup_icon();
         obj.setup_arrangement();
+        obj.setup_monitors();
         obj.setup_clients();
         obj.setup_authorized();
     }

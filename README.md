@@ -416,6 +416,17 @@ It is of the form "aa:bb:cc:..."
 The "Arrangement" section shows where your devices are. Drag a device to the
 left, right, top or bottom of this device, or select it with <kbd>Tab</kbd> and
 press an arrow key. Moving it to an edge that is taken swaps the two devices.
+
+On Windows, each of your monitors is shown and a device is attached to an edge
+of a single monitor. Only that edge leads to the device, and its full length
+corresponds to the full edge of the other device. Edges between two of your own
+monitors can not be used. Pressing the same arrow key again moves the device to
+the next monitor. To cross at the outer edge of all monitors together, turn on
+"use all monitors" for the device. While its monitor is unplugged, a device uses
+the primary monitor, or the outermost one if that edge is not free, unless
+another device is there already. On Linux and macOS, all monitors are treated as
+one.
+
 The arrangement applies to this device only: to also control it *from* the other
 device, set the opposite edge there.
 
@@ -548,6 +559,11 @@ port = 4242
 [[clients]]
 # position (left | right | top | bottom)
 position = "right"
+# optional monitor whose edge leads to the client (Windows only): "all" for the
+# outer edge of all monitors, or the id of a monitor, which is saved here when
+# the client is moved in the "Arrangement" section. If omitted, the primary
+# monitor is used, or the outermost one if that edge of it is not free.
+# monitor = "all"
 # hostname
 hostname = "iridium"
 # activate this client immediately when lan-mouse is started

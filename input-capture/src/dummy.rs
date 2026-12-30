@@ -8,7 +8,7 @@ use futures_core::Stream;
 use input_event::PointerEvent;
 use tokio::time::{self, Instant, Interval};
 
-use super::{Capture, CaptureError, CaptureEvent, Position};
+use super::{Capture, CaptureError, CaptureEvent, Position, ScreenEdge};
 
 pub struct DummyInputCapture {
     start: Option<Instant>,
@@ -34,15 +34,15 @@ impl Default for DummyInputCapture {
 
 #[async_trait]
 impl Capture for DummyInputCapture {
-    async fn create(&mut self, _pos: Position) -> Result<(), CaptureError> {
+    async fn create(&mut self, _edge: ScreenEdge) -> Result<(), CaptureError> {
         Ok(())
     }
 
-    async fn destroy(&mut self, _pos: Position) -> Result<(), CaptureError> {
+    async fn destroy(&mut self, _edge: ScreenEdge) -> Result<(), CaptureError> {
         Ok(())
     }
 
-    async fn release_at(&mut self, _pos: Position, _fraction: u16) -> Result<(), CaptureError> {
+    async fn release_at(&mut self, _edge: ScreenEdge, _fraction: u16) -> Result<(), CaptureError> {
         self.release().await
     }
 
@@ -59,7 +59,7 @@ const FREQUENCY_HZ: f64 = 1.0;
 const RADIUS: f64 = 100.0;
 
 impl Stream for DummyInputCapture {
-    type Item = Result<(Position, CaptureEvent), CaptureError>;
+    type Item = Result<(ScreenEdge, CaptureEvent), CaptureError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let current = ready!(self.interval.poll_tick(cx));
@@ -85,6 +85,6 @@ impl Stream for DummyInputCapture {
                 }))
             }
         };
-        Poll::Ready(Some(Ok((Position::Left, event))))
+        Poll::Ready(Some(Ok((Position::Left.into(), event))))
     }
 }

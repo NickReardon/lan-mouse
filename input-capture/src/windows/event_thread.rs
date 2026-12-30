@@ -9,10 +9,10 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use tokio::sync::mpsc::Sender;
 use tokio::sync::mpsc::error::TrySendError;
-use windows::Win32::Foundation::{FALSE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{FALSE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    DEVMODEW, DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISPLAY_DEVICEW, ENUM_CURRENT_SETTINGS,
-    EnumDisplayDevicesW, EnumDisplaySettingsW,
+    DEVMODEW, DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISPLAY_DEVICE_PRIMARY_DEVICE, DISPLAY_DEVICEW,
+    ENUM_CURRENT_SETTINGS, EnumDisplayDevicesW, EnumDisplaySettingsW,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -45,10 +45,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use input_event::{
     BTN_BACK, BTN_FORWARD, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, Event, KeyboardEvent, PointerEvent,
+    edge::{self, Monitor},
     scancode::{self, Linux},
 };
 
-use super::{CaptureEvent, Position, display_util};
+use crate::MonitorInfo;
+
+use super::{CaptureEvent, ScreenEdge};
 
 pub(crate) struct EventThread {
     request_buffer: Arc<Mutex<Vec<ClientUpdate>>>,
@@ -57,7 +60,7 @@ pub(crate) struct EventThread {
 }
 
 impl EventThread {
-    pub(crate) fn new(event_tx: Sender<(Position, CaptureEvent)>) -> Self {
+    pub(crate) fn new(event_tx: Sender<(ScreenEdge, CaptureEvent)>) -> Self {
         let request_buffer = Default::default();
         let (thread, thread_id) = start(event_tx, Arc::clone(&request_buffer));
         Self {
@@ -73,7 +76,7 @@ impl EventThread {
 
     pub(crate) fn release_at(
         &self,
-        pos: Position,
+        pos: ScreenEdge,
         fraction: u16,
     ) -> tokio::sync::oneshot::Receiver<Result<(), super::CaptureError>> {
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -81,11 +84,11 @@ impl EventThread {
         rx
     }
 
-    pub(crate) fn create(&self, pos: Position) {
+    pub(crate) fn create(&self, pos: ScreenEdge) {
         self.client_update(ClientUpdate::Create(pos));
     }
 
-    pub(crate) fn destroy(&self, pos: Position) {
+    pub(crate) fn destroy(&self, pos: ScreenEdge) {
         self.client_update(ClientUpdate::Destroy(pos));
     }
 
@@ -122,32 +125,32 @@ enum RequestType {
 
 enum ClientUpdate {
     ReleaseAt(
-        Position,
+        ScreenEdge,
         u16,
         tokio::sync::oneshot::Sender<Result<(), super::CaptureError>>,
     ),
-    Create(Position),
-    Destroy(Position),
+    Create(ScreenEdge),
+    Destroy(ScreenEdge),
 }
 
-fn blocking_send_event(pos: Position, event: CaptureEvent) {
+fn blocking_send_event(pos: ScreenEdge, event: CaptureEvent) {
     EVENT_TX.with_borrow_mut(|tx| tx.as_mut().unwrap().blocking_send((pos, event)).unwrap())
 }
 
 fn try_send_event(
-    pos: Position,
+    pos: ScreenEdge,
     event: CaptureEvent,
-) -> Result<(), TrySendError<(Position, CaptureEvent)>> {
+) -> Result<(), TrySendError<(ScreenEdge, CaptureEvent)>> {
     EVENT_TX.with_borrow_mut(|tx| tx.as_mut().unwrap().try_send((pos, event)))
 }
 
 thread_local! {
     /// all configured clients
-    static CLIENTS: RefCell<HashSet<Position>> = RefCell::new(HashSet::new());
+    static CLIENTS: RefCell<Vec<ScreenEdge>> = const { RefCell::new(Vec::new()) };
     /// currently active client
-    static ACTIVE_CLIENT: Cell<Option<Position>> = const { Cell::new(None) };
+    static ACTIVE_CLIENT: Cell<Option<ScreenEdge>> = const { Cell::new(None) };
     /// input event channel
-    static EVENT_TX: RefCell<Option<Sender<(Position, CaptureEvent)>>> = const { RefCell::new(None) };
+    static EVENT_TX: RefCell<Option<Sender<(ScreenEdge, CaptureEvent)>>> = const { RefCell::new(None) };
     /// position of barrier entry
     static ENTRY_POINT: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
     /// time of the hook event that entered the barrier
@@ -157,7 +160,7 @@ thread_local! {
     /// virtual-key codes of keys that went down while Windows had control
     static LOCAL_KEYS: RefCell<HashSet<u32>> = RefCell::new(HashSet::new());
     /// displays and generation counter
-    static DISPLAYS: RefCell<(Vec<RECT>, i32)> = const { RefCell::new((Vec::new(), 0)) };
+    static DISPLAYS: RefCell<(Vec<Monitor>, i32)> = const { RefCell::new((Vec::new(), 0)) };
     /// hook motion events seen since the last relative raw input motion
     static HOOK_MOVES_WITHOUT_RAW: Cell<u32> = const { Cell::new(0) };
     /// captured hook events of any kind seen since the last raw mouse input
@@ -249,7 +252,7 @@ fn get_msg() -> Option<MSG> {
 }
 
 fn start(
-    event_tx: Sender<(Position, CaptureEvent)>,
+    event_tx: Sender<(ScreenEdge, CaptureEvent)>,
     request_buffer: Arc<Mutex<Vec<ClientUpdate>>>,
 ) -> (thread::JoinHandle<()>, u32) {
     /* condition variable to wait for thead id */
@@ -269,7 +272,7 @@ fn start(
 
 fn start_routine(
     ready: Arc<(Condvar, Mutex<Option<u32>>)>,
-    event_tx: Sender<(Position, CaptureEvent)>,
+    event_tx: Sender<(ScreenEdge, CaptureEvent)>,
     request_buffer: Arc<Mutex<Vec<ClientUpdate>>>,
 ) {
     EVENT_TX.replace(Some(event_tx));
@@ -408,20 +411,29 @@ fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
         return ret;
     }
 
-    /* check if a client was activated */
+    let point = |(x, y): (i32, i32)| (f64::from(x), f64::from(y));
+    let (prev, curr) = (point(prev_pos), point(curr_pos));
+
+    /* check if the edge of a client was crossed */
     let entered = DISPLAYS.with_borrow_mut(|(displays, generation)| {
         update_display_regions(displays, generation);
-        display_util::entered_barrier(prev_pos, curr_pos, displays)
+        let entered = CLIENTS.with_borrow(|clients| {
+            let edges: Vec<_> = clients
+                .iter()
+                .map(|c| (c.pos.edge(), c.attachment))
+                .collect();
+            edge::crossed(displays, &edges, prev, curr).map(|i| clients[i])
+        });
+        if entered.is_none() {
+            let (x, y) = edge::held_back(displays, prev, curr);
+            PREV_POS.replace(Some((x as i32, y as i32)));
+        }
+        entered
     });
 
     let Some(pos) = entered else {
         return ret;
     };
-
-    /* check if a client is registered for the barrier */
-    if !CLIENTS.with_borrow(|clients| clients.contains(&pos)) {
-        return ret;
-    }
 
     /* update active client and entry point */
     ACTIVE_CLIENT.replace(Some(pos));
@@ -431,7 +443,13 @@ fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
         keys.retain(|&vk| unsafe { GetAsyncKeyState(vk as i32) } < 0);
     });
     let entry_point = DISPLAYS.with_borrow(|(displays, _)| {
-        display_util::clamp_to_display_bounds(displays, prev_pos, curr_pos)
+        /* clamp to the display where the movement came from */
+        let display = displays
+            .iter()
+            .find(|d| d.rect.contains(prev))
+            .expect("crossing starts on a display");
+        let (x, y) = display.rect.clamp(curr);
+        (x as i32, y as i32)
     });
     ENTRY_POINT.replace(entry_point);
     ENTRY_TIME.set(mouse_low_level.time);
@@ -441,11 +459,11 @@ fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
     log::debug!("ENTERED @ {prev_pos:?} -> {curr_pos:?}");
     let active = ACTIVE_CLIENT.get().expect("active client");
     let fraction = DISPLAYS.with_borrow(|(displays, _)| {
-        let displays = display_util::rects(displays);
-        input_event::edge::bounds(&displays).map(|b| {
-            let fraction = input_event::edge::fraction(
+        let area = edge::area(displays, active.pos.edge(), active.attachment);
+        edge::bounds(&area).map(|b| {
+            let fraction = edge::fraction(
                 b,
-                active.edge(),
+                active.pos.edge(),
                 f64::from(entry_point.0),
                 f64::from(entry_point.1),
             );
@@ -719,7 +737,7 @@ fn handle_raw_input(lparam: LPARAM) {
     }
 }
 
-fn send_raw_event(pos: Position, event: PointerEvent) {
+fn send_raw_event(pos: ScreenEdge, event: PointerEvent) {
     if let Err(e) = try_send_event(pos, CaptureEvent::Input(Event::Pointer(event))) {
         log::warn!("e: {e}");
     }
@@ -775,57 +793,83 @@ fn raw_button_events(flags: u16, data: u16, swapped: bool) -> Vec<PointerEvent> 
 
 static DISPLAY_RESOLUTION_GENERATION: AtomicI32 = AtomicI32::new(1);
 
-fn update_display_regions(displays: &mut Vec<RECT>, generation: &mut i32) {
+fn update_display_regions(displays: &mut Vec<Monitor>, generation: &mut i32) {
     let global_generation = DISPLAY_RESOLUTION_GENERATION.load(Ordering::Acquire);
     if *generation != global_generation {
-        enumerate_displays(displays);
-        log::debug!("displays: {displays:?}");
+        let monitors = enumerate_displays();
+        log::info!("displays: {monitors:?}");
+        *displays = monitors.iter().map(MonitorInfo::geometry).collect();
         *generation = global_generation;
     }
 }
 
-fn enumerate_displays(display_rects: &mut Vec<RECT>) {
-    display_rects.clear();
-    unsafe {
-        let mut devices = vec![];
-        for i in 0.. {
-            let mut device: DISPLAY_DEVICEW = std::mem::zeroed();
-            device.cb = std::mem::size_of::<DISPLAY_DEVICEW>() as u32;
-            let ret = EnumDisplayDevicesW(None, i, &mut device, EDD_GET_DEVICE_INTERFACE_NAME);
-            if ret == FALSE {
-                break;
-            }
-            if device
-                .StateFlags
-                .contains(DISPLAY_DEVICE_ATTACHED_TO_DESKTOP)
-            {
-                devices.push(device.DeviceName);
-            }
-        }
-        for device in devices {
-            let mut dev_mode: DEVMODEW = std::mem::zeroed();
-            dev_mode.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
-            let ret = EnumDisplaySettingsW(
-                PCWSTR::from_raw(&device as *const _),
-                ENUM_CURRENT_SETTINGS,
-                &mut dev_mode,
-            );
+/// The connected monitors in physical pixels, the unit of the mouse hook.
+pub(crate) fn monitors() -> Vec<MonitorInfo> {
+    let previous =
+        unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    let monitors = enumerate_displays();
+    if !previous.0.is_null() {
+        unsafe { SetThreadDpiAwarenessContext(previous) };
+    }
+    monitors
+}
+
+fn display_devices(adapter: PCWSTR) -> impl Iterator<Item = DISPLAY_DEVICEW> {
+    (0..).map_while(move |i| {
+        let mut device = DISPLAY_DEVICEW {
+            cb: size_of::<DISPLAY_DEVICEW>() as u32,
+            ..Default::default()
+        };
+        let ret =
+            unsafe { EnumDisplayDevicesW(adapter, i, &mut device, EDD_GET_DEVICE_INTERFACE_NAME) };
+        (ret != FALSE).then_some(device)
+    })
+}
+
+fn utf16_to_string(buffer: &[u16]) -> String {
+    let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+    String::from_utf16_lossy(&buffer[..len])
+}
+
+/// The interface name of a monitor contains its model and the output it is
+/// connected to. Unlike the number of the display, it survives restarts.
+fn monitor_name(adapter: &DISPLAY_DEVICEW) -> String {
+    display_devices(PCWSTR::from_raw(adapter.DeviceName.as_ptr()))
+        .map(|monitor| utf16_to_string(&monitor.DeviceID))
+        .find(|name| !name.is_empty())
+        .unwrap_or_else(|| utf16_to_string(&adapter.DeviceName))
+}
+
+fn enumerate_displays() -> Vec<MonitorInfo> {
+    display_devices(PCWSTR::null())
+        .filter(|d| d.StateFlags.contains(DISPLAY_DEVICE_ATTACHED_TO_DESKTOP))
+        .filter_map(|device| {
+            let mut mode = DEVMODEW {
+                dmSize: size_of::<DEVMODEW>() as u16,
+                ..Default::default()
+            };
+            let ret = unsafe {
+                EnumDisplaySettingsW(
+                    PCWSTR::from_raw(device.DeviceName.as_ptr()),
+                    ENUM_CURRENT_SETTINGS,
+                    &mut mode,
+                )
+            };
             if ret == FALSE {
                 log::warn!("no display mode");
+                return None;
             }
-
-            let pos = dev_mode.Anonymous1.Anonymous2.dmPosition;
-            let (x, y) = (pos.x, pos.y);
-            let (width, height) = (dev_mode.dmPelsWidth, dev_mode.dmPelsHeight);
-
-            display_rects.push(RECT {
-                left: x,
-                right: x + width as i32,
-                top: y,
-                bottom: y + height as i32,
-            });
-        }
-    }
+            let position = unsafe { mode.Anonymous1.Anonymous2.dmPosition };
+            Some(MonitorInfo {
+                name: monitor_name(&device),
+                x: position.x,
+                y: position.y,
+                width: mode.dmPelsWidth as i32,
+                height: mode.dmPelsHeight as i32,
+                primary: device.StateFlags.contains(DISPLAY_DEVICE_PRIMARY_DEVICE),
+            })
+        })
+        .collect()
 }
 
 fn update_clients(request: ClientUpdate) {
@@ -834,10 +878,10 @@ fn update_clients(request: ClientUpdate) {
             ACTIVE_CLIENT.take();
             let (point, bounds) = DISPLAYS.with_borrow_mut(|(displays, generation)| {
                 update_display_regions(displays, generation);
-                let displays = display_util::rects(displays);
+                let area = edge::area(displays, pos.pos.edge(), pos.attachment);
                 (
-                    input_event::edge::entry(&displays, pos.edge(), fraction),
-                    input_event::edge::bounds(&displays),
+                    edge::entry(&area, pos.pos.edge(), fraction),
+                    edge::bounds(&area),
                 )
             });
             let result = if let Some((x, y)) = point {
@@ -860,16 +904,12 @@ fn update_clients(request: ClientUpdate) {
                     } {
                         Ok(()) => {
                             if let Some(bounds) = bounds {
-                                let mapped = f64::from(input_event::edge::fraction(
+                                let mapped =
+                                    f64::from(edge::fraction(bounds, pos.pos.edge(), x, y)) * 100.0
+                                        / f64::from(u16::MAX);
+                                let observed = f64::from(edge::fraction(
                                     bounds,
-                                    pos.edge(),
-                                    x,
-                                    y,
-                                )) * 100.0
-                                    / f64::from(u16::MAX);
-                                let observed = f64::from(input_event::edge::fraction(
-                                    bounds,
-                                    pos.edge(),
+                                    pos.pos.edge(),
                                     f64::from(actual.x),
                                     f64::from(actual.y),
                                 )) * 100.0
@@ -897,7 +937,7 @@ fn update_clients(request: ClientUpdate) {
             let _ = done.send(result);
         }
         ClientUpdate::Create(pos) => {
-            CLIENTS.with_borrow_mut(|clients| clients.insert(pos));
+            CLIENTS.with_borrow_mut(|clients| clients.push(pos));
         }
         ClientUpdate::Destroy(pos) => {
             if let Some(active_pos) = ACTIVE_CLIENT.get() {
@@ -905,7 +945,7 @@ fn update_clients(request: ClientUpdate) {
                     let _ = ACTIVE_CLIENT.take();
                 }
             }
-            CLIENTS.with_borrow_mut(|clients| clients.remove(&pos));
+            CLIENTS.with_borrow_mut(|clients| clients.retain(|&c| c != pos));
         }
     }
 }

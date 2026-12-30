@@ -3,7 +3,7 @@ use std::task::Poll;
 use async_trait::async_trait;
 use futures_core::Stream;
 
-use super::{Capture, CaptureError, CaptureEvent, Position, error::X11InputCaptureCreationError};
+use super::{Capture, CaptureError, CaptureEvent, ScreenEdge, error::X11InputCaptureCreationError};
 
 pub struct X11InputCapture {}
 
@@ -15,15 +15,15 @@ impl X11InputCapture {
 
 #[async_trait]
 impl Capture for X11InputCapture {
-    async fn create(&mut self, _pos: Position) -> Result<(), CaptureError> {
+    async fn create(&mut self, _edge: ScreenEdge) -> Result<(), CaptureError> {
         Ok(())
     }
 
-    async fn destroy(&mut self, _pos: Position) -> Result<(), CaptureError> {
+    async fn destroy(&mut self, _edge: ScreenEdge) -> Result<(), CaptureError> {
         Ok(())
     }
 
-    async fn release_at(&mut self, _pos: Position, _fraction: u16) -> Result<(), CaptureError> {
+    async fn release_at(&mut self, _edge: ScreenEdge, _fraction: u16) -> Result<(), CaptureError> {
         self.release().await
     }
 
@@ -37,7 +37,7 @@ impl Capture for X11InputCapture {
 }
 
 impl Stream for X11InputCapture {
-    type Item = Result<(Position, CaptureEvent), CaptureError>;
+    type Item = Result<(ScreenEdge, CaptureEvent), CaptureError>;
 
     fn poll_next(
         self: std::pin::Pin<&mut Self>,

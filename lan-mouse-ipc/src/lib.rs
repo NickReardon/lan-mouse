@@ -14,6 +14,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use input_event::edge::{self, Edge};
 use serde::{Deserialize, Serialize};
 
 mod connect;
@@ -81,6 +82,72 @@ impl Position {
             Position::Bottom => Position::Top,
         }
     }
+
+    pub fn edge(self) -> Edge {
+        match self {
+            Position::Left => Edge::Left,
+            Position::Right => Edge::Right,
+            Position::Top => Edge::Top,
+            Position::Bottom => Edge::Bottom,
+        }
+    }
+}
+
+/// The monitor whose edge leads to a client.
+#[derive(Debug, Default, Eq, Hash, PartialEq, Clone, Serialize, Deserialize)]
+pub enum MonitorChoice {
+    /// the primary monitor, or the outermost one if another monitor is next to
+    /// that edge of the primary monitor
+    #[default]
+    Auto,
+    /// the outer edge of all monitors together
+    Desktop,
+    /// the monitor with this id, `Auto` while it is not available
+    Monitor(String),
+}
+
+impl MonitorChoice {
+    pub fn attachment(&self) -> edge::Attachment {
+        match self {
+            Self::Auto => edge::Attachment::Auto,
+            Self::Desktop => edge::Attachment::Desktop,
+            Self::Monitor(id) => edge::Attachment::Monitor(edge::MonitorId::new(id)),
+        }
+    }
+}
+
+/// Where a client is, relative to the monitors of this device.
+#[derive(Debug, Default, Eq, PartialEq, Clone, Serialize, Deserialize)]
+pub struct Placement {
+    pub pos: Position,
+    pub monitor: MonitorChoice,
+}
+
+/// A monitor of this device.
+#[derive(Debug, Eq, PartialEq, Clone, Serialize, Deserialize)]
+pub struct Monitor {
+    /// stays the same across restarts, see [`MonitorChoice::Monitor`]
+    pub id: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub primary: bool,
+}
+
+impl Monitor {
+    pub fn geometry(&self) -> edge::Monitor {
+        edge::Monitor {
+            id: edge::MonitorId::new(&self.id),
+            rect: edge::Rect {
+                left: f64::from(self.x),
+                top: f64::from(self.y),
+                right: f64::from(self.x + self.width),
+                bottom: f64::from(self.y + self.height),
+            },
+            primary: self.primary,
+        }
+    }
 }
 
 #[derive(Debug, Error)]
@@ -142,6 +209,9 @@ pub struct ClientConfig {
     pub port: u16,
     /// position of a client on screen
     pub pos: Position,
+    /// monitor whose edge leads to the client
+    #[serde(default)]
+    pub monitor: MonitorChoice,
     /// enter hook
     pub cmd: Option<String>,
     /// leave hook
@@ -159,6 +229,7 @@ impl Default for ClientConfig {
             hostname: Default::default(),
             fix_ips: Default::default(),
             pos: Default::default(),
+            monitor: Default::default(),
             cmd: None,
             leave_cmd: None,
             fingerprint: None,
@@ -239,6 +310,9 @@ pub enum FrontendEvent {
     PortChanged(u16, Option<String>),
     /// list of all clients, used for initial state synchronization
     Enumerate(Vec<(ClientHandle, ClientConfig, ClientState)>),
+    /// the monitors that clients can be attached to, empty if only the edges
+    /// of the whole desktop are supported
+    Monitors(Vec<Monitor>),
     /// an error occured
     Error(String),
     /// capture status
@@ -297,9 +371,11 @@ pub enum FrontendRequest {
     UpdatePort(ClientHandle, u16),
     /// update position
     UpdatePosition(ClientHandle, Position),
-    /// update the positions of several clients at once, e.g. to exchange two
+    /// update the placements of several clients at once, e.g. to exchange two
     /// active clients without deactivating either
-    UpdatePositions(Vec<(ClientHandle, Position)>),
+    UpdatePlacements(Vec<(ClientHandle, Placement)>),
+    /// check whether the monitors changed
+    RefreshMonitors,
     /// update fix-ips
     UpdateFixIps(ClientHandle, Vec<IpAddr>),
     /// request reenabling input capture

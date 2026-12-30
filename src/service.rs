@@ -1,5 +1,5 @@
 use crate::{
-    capture::{Capture, CaptureType, ICaptureEvent},
+    capture::{Capture, CaptureType, ICaptureEvent, to_capture_pos},
     client::ClientManager,
     config::{Config, ConfigClient},
     connect::{LanMouseConnection, PeerIdentityEvent},
@@ -9,9 +9,11 @@ use crate::{
     listen::{LanMouseListener, ListenerCreationError},
 };
 use futures::StreamExt;
+use input_capture::ScreenEdge;
+use input_event::edge;
 use lan_mouse_ipc::{
     AsyncFrontendListener, ClientHandle, FrontendEvent, FrontendRequest, IpcError,
-    IpcListenerCreationError, Position, Status,
+    IpcListenerCreationError, Monitor, MonitorChoice, Placement, Position, Status,
 };
 use local_channel::mpsc::{Receiver, channel};
 use log;
@@ -41,6 +43,8 @@ pub enum ServiceError {
 pub struct Service {
     /// configuration
     config: Config,
+    /// monitors that clients can be attached to
+    monitors: Vec<Monitor>,
     /// input capture
     capture: Capture,
     /// input emulation
@@ -92,11 +96,58 @@ struct Incoming {
     fingerprint: String,
     addr: SocketAddr,
     pos: Position,
+    /// where the cursor returns to the peer
+    edge: ScreenEdge,
 }
 
 /// how long to wait for the frontend to report its window identifier
 /// before starting input capture / emulation without one
 const WINDOW_ID_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn connected_monitors() -> Vec<Monitor> {
+    input_capture::monitors()
+        .into_iter()
+        .map(|m| Monitor {
+            id: m.name,
+            x: m.x,
+            y: m.y,
+            width: m.width,
+            height: m.height,
+            primary: m.primary,
+        })
+        .collect()
+}
+
+fn to_screen_edge(placement: &Placement) -> ScreenEdge {
+    ScreenEdge {
+        pos: to_capture_pos(placement.pos),
+        attachment: placement.monitor.attachment(),
+    }
+}
+
+/// index into `monitors`
+fn attached_monitor(monitors: &[Monitor], placement: &Placement) -> Option<usize> {
+    let geometry: Vec<_> = monitors.iter().map(Monitor::geometry).collect();
+    let attachment = placement.monitor.attachment();
+    edge::attached(&geometry, placement.pos.edge(), attachment)
+}
+
+/// Whether only one of the clients at `a` and `b` can be active.
+///
+/// Clients of an unplugged monitor do not count: they stay active for when it
+/// returns, without turning off the client whose edge they fall back to.
+fn is_same_edge(monitors: &[Monitor], a: &Placement, b: &Placement) -> bool {
+    if a == b {
+        return true;
+    }
+    if a.pos != b.pos || attached_monitor(monitors, a) != attached_monitor(monitors, b) {
+        return false;
+    }
+    let geometry: Vec<_> = monitors.iter().map(Monitor::geometry).collect();
+    let is_fallback =
+        |p: &Placement| edge::is_fallback(&geometry, p.pos.edge(), p.monitor.attachment());
+    !is_fallback(a) && !is_fallback(b)
+}
 
 /// `None` if there is no portal backend that could make use of the identifier
 fn to_emulation_window_id(
@@ -191,6 +242,7 @@ impl Service {
         let port = config.port();
         let service = Self {
             config,
+            monitors: connected_monitors(),
             capture,
             emulation,
             frontend_listener,
@@ -328,10 +380,11 @@ impl Service {
                 self.update_pos(handle, pos);
                 self.save_config();
             }
-            FrontendRequest::UpdatePositions(positions) => {
-                self.update_positions(positions);
+            FrontendRequest::UpdatePlacements(placements) => {
+                self.update_placements(placements);
                 self.save_config();
             }
+            FrontendRequest::RefreshMonitors => self.refresh_monitors(),
             FrontendRequest::ResolveDns(handle) => self.resolve(handle),
             FrontendRequest::Sync => self.sync_frontend(),
             FrontendRequest::RemoveAuthorizedKey(key) => {
@@ -378,6 +431,7 @@ impl Service {
                 hostname: c.hostname,
                 port: c.port,
                 pos: c.pos,
+                monitor: c.monitor,
                 active: s.active,
                 enter_hook: c.cmd,
                 leave_hook: c.leave_cmd,
@@ -434,12 +488,7 @@ impl Service {
                 fingerprint,
             } => {
                 if let Some(fraction) = fraction {
-                    let edge = match pos {
-                        lan_mouse_ipc::Position::Left => input_capture::Position::Left,
-                        lan_mouse_ipc::Position::Right => input_capture::Position::Right,
-                        lan_mouse_ipc::Position::Top => input_capture::Position::Top,
-                        lan_mouse_ipc::Position::Bottom => input_capture::Position::Bottom,
-                    };
+                    let edge = self.incoming_edge(pos, &fingerprint);
                     if !self.capture.release_at(edge, fraction).await {
                         log::warn!(
                             "could not position cursor for incoming peer {addr}; continuing with existing position"
@@ -565,6 +614,8 @@ impl Service {
     }
 
     fn sync_frontend(&mut self) {
+        self.refresh_monitors();
+        self.notify_frontend(FrontendEvent::Monitors(self.monitors.clone()));
         self.enumerate();
         self.notify_frontend(FrontendEvent::EmulationStatus(self.emulation_status));
         self.notify_frontend(FrontendEvent::CaptureStatus(self.capture_status));
@@ -576,12 +627,93 @@ impl Service {
         self.notify_frontend(FrontendEvent::AuthorizedUpdated(keys));
     }
 
+    /// The capture backend follows changes of the monitors on its own. This is
+    /// for frontends and for telling which clients share an edge.
+    fn refresh_monitors(&mut self) {
+        let monitors = connected_monitors();
+        if monitors != self.monitors {
+            log::info!("monitors changed: {monitors:?}");
+            self.monitors = monitors;
+            self.notify_frontend(FrontendEvent::Monitors(self.monitors.clone()));
+            self.refresh_incoming();
+        }
+    }
+
+    /// The active client whose edge is the same as that of `placement`. The
+    /// edge of all monitors counts as that of the monitor standing in for them.
+    fn active_client_at(
+        &self,
+        placement: &Placement,
+        except: Option<ClientHandle>,
+    ) -> Option<ClientHandle> {
+        self.client_manager
+            .active_clients()
+            .into_iter()
+            .filter(|&handle| Some(handle) != except)
+            .find(|&handle| {
+                let other = self.client_manager.get_placement(handle);
+                other.is_some_and(|other| is_same_edge(&self.monitors, &other, placement))
+            })
+    }
+
+    /// The edge where a peer that controls this device entered, and where the
+    /// cursor returns to it.
+    ///
+    /// The peer only knows the side. The monitor is that of the client on that
+    /// side: if it is another device, both have to notice the cursor leaving.
+    fn incoming_edge(&self, pos: Position, fingerprint: &str) -> ScreenEdge {
+        let own_client = self
+            .client_manager
+            .active_clients()
+            .into_iter()
+            .filter_map(|handle| self.client_manager.get_state(handle))
+            .find(|(c, _)| c.pos == pos && c.fingerprint.as_deref() == Some(fingerprint))
+            .map(|(c, _)| c.monitor);
+        let monitor = own_client.unwrap_or_else(|| {
+            let automatic = Placement {
+                pos,
+                monitor: MonitorChoice::Auto,
+            };
+            let automatic_edge = attached_monitor(&self.monitors, &automatic);
+            self.active_client_at(&automatic, None)
+                .and_then(|handle| self.client_manager.get_placement(handle))
+                .or_else(|| {
+                    // a client that only falls back to this edge
+                    self.client_manager
+                        .active_clients()
+                        .into_iter()
+                        .filter_map(|handle| self.client_manager.get_placement(handle))
+                        .find(|p| {
+                            p.pos == pos && attached_monitor(&self.monitors, p) == automatic_edge
+                        })
+                })
+                .unwrap_or(automatic)
+                .monitor
+        });
+        to_screen_edge(&Placement { pos, monitor })
+    }
+
+    /// Move the edges of incoming connections along with the clients.
+    fn refresh_incoming(&mut self) {
+        let moved: Vec<_> = self
+            .incoming_conn_info
+            .values()
+            .filter(|i| self.incoming_edge(i.pos, &i.fingerprint) != i.edge)
+            .map(|i| (i.addr, i.pos, i.fingerprint.clone()))
+            .collect();
+        for (addr, pos, fingerprint) in moved {
+            self.remove_incoming(addr);
+            self.add_incoming(addr, pos, fingerprint);
+        }
+    }
+
     const ENTER_HANDLE_BEGIN: u64 = u64::MAX / 2 + 1;
 
     fn add_incoming(&mut self, addr: SocketAddr, pos: Position, fingerprint: String) {
         let handle = Self::ENTER_HANDLE_BEGIN + self.next_trigger_handle;
         self.next_trigger_handle += 1;
-        self.capture.create(handle, pos, CaptureType::EnterOnly);
+        let edge = self.incoming_edge(pos, &fingerprint);
+        self.capture.create(handle, edge, CaptureType::EnterOnly);
         self.incoming_conns.insert(addr);
         self.incoming_conn_info.insert(
             handle,
@@ -589,6 +721,7 @@ impl Service {
                 fingerprint,
                 addr,
                 pos,
+                edge,
             },
         );
     }
@@ -677,6 +810,7 @@ impl Service {
         log::debug!("deactivating client {handle}");
         if self.client_manager.deactivate_client(handle) {
             self.capture.destroy(handle);
+            self.refresh_incoming();
             self.broadcast_client(handle);
             log::info!("deactivated client {handle}");
         }
@@ -689,22 +823,22 @@ impl Service {
         self.resolve(handle);
 
         /* deactivate potential other client at this position */
-        let Some(pos) = self.client_manager.get_pos(handle) else {
+        let Some(placement) = self.client_manager.get_placement(handle) else {
             return;
         };
-
-        if let Some(other) = self.client_manager.client_at(pos) {
-            if other != handle {
-                self.deactivate_client(other);
-            }
+        // several, if they share the edge since a monitor was removed
+        while let Some(other) = self.active_client_at(&placement, Some(handle)) {
+            self.deactivate_client(other);
         }
 
         /* activate the client */
         if self.client_manager.activate_client(handle) {
             /* notify capture and frontends */
-            self.capture.create(handle, pos, CaptureType::Default);
+            let edge = to_screen_edge(&placement);
+            self.capture.create(handle, edge, CaptureType::Default);
+            self.refresh_incoming();
             self.broadcast_client(handle);
-            log::info!("activated client {handle} ({pos})");
+            log::info!("activated client {handle} ({edge})");
         }
     }
 
@@ -731,6 +865,7 @@ impl Service {
             .unwrap_or(false)
         {
             self.capture.destroy(handle);
+            self.refresh_incoming();
         }
         self.notify_frontend(FrontendEvent::Deleted(handle));
     }
@@ -754,33 +889,39 @@ impl Service {
     }
 
     fn update_pos(&mut self, handle: ClientHandle, pos: Position) {
+        let Some(placement) = self.client_manager.get_placement(handle) else {
+            return self.broadcast_client(handle);
+        };
+        let placement = Placement { pos, ..placement };
         // update state in event input emulator & input capture
-        if self.client_manager.set_pos(handle, pos) {
+        if self.client_manager.set_placement(handle, placement) {
             self.deactivate_client(handle);
             self.activate_client(handle);
         }
         self.broadcast_client(handle);
     }
 
-    fn update_positions(&mut self, positions: Vec<(ClientHandle, Position)>) {
+    fn update_placements(&mut self, placements: Vec<(ClientHandle, Placement)>) {
         // Free all edges before occupying any of them, so that clients can
         // take each other's place.
-        let moved = self.client_manager.set_positions(positions);
+        let moved = self.client_manager.set_placements(placements);
         for &handle in &moved {
             self.client_manager.deactivate_client(handle);
             self.capture.destroy(handle);
         }
         for handle in moved {
-            let Some(pos) = self.client_manager.get_pos(handle) else {
+            let Some(placement) = self.client_manager.get_placement(handle) else {
                 continue;
             };
             // only if the request did not account for a client at this edge
-            if let Some(other) = self.client_manager.client_at(pos) {
+            while let Some(other) = self.active_client_at(&placement, None) {
                 self.deactivate_client(other);
             }
             self.client_manager.activate_client(handle);
-            self.capture.create(handle, pos, CaptureType::Default);
+            let edge = to_screen_edge(&placement);
+            self.capture.create(handle, edge, CaptureType::Default);
         }
+        self.refresh_incoming();
         // one event, so that frontends never see a half finished exchange
         self.enumerate();
     }
@@ -1078,5 +1219,40 @@ mod hook_tests {
                 .expect("leave hook did not run");
             })
             .await;
+    }
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::*;
+
+    #[test]
+    fn clients_share_a_side_at_different_monitors() {
+        let monitor = |id: &str, x, primary| Monitor {
+            id: id.into(),
+            x,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            primary,
+        };
+        let on = |id: &str| MonitorChoice::Monitor(id.into());
+        let both = [monitor("main", 0, true), monitor("side", 1920, false)];
+        let same = |monitors: &[Monitor], a: MonitorChoice, b: MonitorChoice| {
+            let [a, b] = [a, b].map(|monitor| Placement {
+                pos: Position::Bottom,
+                monitor,
+            });
+            is_same_edge(monitors, &a, &b)
+        };
+        assert!(!same(&both, on("main"), on("side")));
+        assert!(same(&both, on("main"), MonitorChoice::Auto));
+        assert!(same(&both, on("main"), MonitorChoice::Desktop));
+        assert!(!same(&both, on("side"), MonitorChoice::Desktop));
+        // "side" is unplugged
+        assert!(!same(&both[..1], on("main"), on("side")));
+        assert!(same(&both[..1], on("side"), on("side")));
+        // the platform does not support monitors
+        assert!(same(&[], on("main"), on("side")));
     }
 }

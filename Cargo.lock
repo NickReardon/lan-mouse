@@ -2239,6 +2239,7 @@ dependencies = [
  "glib-build-tools",
  "gtk4",
  "hostname",
+ "input-event",
  "lan-mouse-ipc",
  "libadwaita",
  "log",
@@ -2252,6 +2253,7 @@ name = "lan-mouse-ipc"
 version = "0.4.0"
 dependencies = [
  "futures",
+ "input-event",
  "log",
  "serde",
  "serde_json",

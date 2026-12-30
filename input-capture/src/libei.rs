@@ -42,7 +42,7 @@ use input_event::Event;
 use crate::{CaptureEvent, WindowIdentifier};
 
 use super::{
-    Capture as LanMouseInputCapture, Position,
+    Capture as LanMouseInputCapture, Position, ScreenEdge,
     error::{CaptureError, LibeiCaptureCreationError},
 };
 
@@ -691,23 +691,23 @@ async fn handle_ei_event(
 
 #[async_trait]
 impl LanMouseInputCapture for LibeiInputCapture {
-    async fn create(&mut self, pos: Position) -> Result<(), CaptureError> {
+    async fn create(&mut self, edge: ScreenEdge) -> Result<(), CaptureError> {
         let _ = self
             .notify_capture
-            .send(LibeiNotifyEvent::Create(pos))
+            .send(LibeiNotifyEvent::Create(edge.pos))
             .await;
         Ok(())
     }
 
-    async fn destroy(&mut self, pos: Position) -> Result<(), CaptureError> {
+    async fn destroy(&mut self, edge: ScreenEdge) -> Result<(), CaptureError> {
         let _ = self
             .notify_capture
-            .send(LibeiNotifyEvent::Destroy(pos))
+            .send(LibeiNotifyEvent::Destroy(edge.pos))
             .await;
         Ok(())
     }
 
-    async fn release_at(&mut self, _pos: Position, _fraction: u16) -> Result<(), CaptureError> {
+    async fn release_at(&mut self, _edge: ScreenEdge, _fraction: u16) -> Result<(), CaptureError> {
         self.release().await
     }
 
@@ -741,7 +741,7 @@ impl Drop for LibeiInputCapture {
 }
 
 impl Stream for LibeiInputCapture {
-    type Item = Result<(Position, CaptureEvent), CaptureError>;
+    type Item = Result<(ScreenEdge, CaptureEvent), CaptureError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<Option<Self::Item>> {
         match self.capture_task.poll_unpin(cx) {
@@ -749,7 +749,10 @@ impl Stream for LibeiInputCapture {
                 Ok(()) => Poll::Ready(None),
                 Err(e) => Poll::Ready(Some(Err(e))),
             },
-            Poll::Pending => self.event_rx.poll_recv(cx).map(|e| e.map(Result::Ok)),
+            Poll::Pending => self
+                .event_rx
+                .poll_recv(cx)
+                .map(|e| e.map(|(pos, e)| Ok((pos.into(), e)))),
         }
     }
 }
