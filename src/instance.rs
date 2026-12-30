@@ -152,9 +152,9 @@ fn instances(system: &System, current: Pid) -> Result<Vec<Instance>, StartupErro
         let Some(executable) = executable(process) else {
             continue;
         };
-        if executable.file_stem().and_then(|s| s.to_str()) != Some("lan-mouse")
-            || is_control_command(process.cmd())
-        {
+        // lan-mousew.exe is the installer's copy without a console window
+        let name = executable.file_stem().and_then(|s| s.to_str());
+        if !matches!(name, Some("lan-mouse" | "lan-mousew")) || is_control_command(process.cmd()) {
             continue;
         }
         if !*binaries

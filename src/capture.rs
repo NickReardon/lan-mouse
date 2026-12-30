@@ -1,12 +1,14 @@
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
 use futures::StreamExt;
 use input_capture::{
     CaptureError, CaptureEvent, CaptureHandle, InputCapture, InputCaptureError, Position,
+    WindowIdentifier,
 };
 use input_event::{Event, KeyboardEvent, scancode};
 use lan_mouse_proto::ProtoEvent;
@@ -30,10 +32,10 @@ pub(crate) enum ICaptureEvent {
     CaptureDisabled,
     /// capture disabled
     CaptureEnabled,
-    /// A (new) client was entered.
+    /// A (new) client was entered and acknowledged the connection.
     /// In contrast to [`ICaptureEvent::CaptureBegin`] this
-    /// event is only triggered when the capture was
-    /// explicitly released in the meantime by
+    /// event is not triggered for unreachable clients and only
+    /// when the capture was explicitly released in the meantime by
     /// either the remote client leaving its device region,
     /// a new device entering the screen or the release bind.
     ClientEntered(u64),
@@ -42,7 +44,8 @@ pub(crate) enum ICaptureEvent {
     /// [`ICaptureEvent::ClientEntered`] for the leave side
     /// and fires on every release path (release-bind chord,
     /// remote `Leave`, explicit `Release` request, send
-    /// failure, or destroy of the active capture).
+    /// failure, or destroy of the active capture), provided
+    /// that the client was entered before.
     ClientLeft(u64),
 }
 
@@ -76,6 +79,8 @@ impl Capture {
         backend: Option<input_capture::Backend>,
         conn: LanMouseConnection,
         release_bind: Vec<scancode::Linux>,
+        window_identifier: Arc<Mutex<Option<WindowIdentifier>>>,
+        notify_startup: Option<CancellationToken>,
     ) -> Self {
         let (request_tx, request_rx) = channel();
         let (event_tx, event_rx) = channel();
@@ -92,6 +97,8 @@ impl Capture {
             state: Default::default(),
             entry_fraction: None,
             last_entry: None,
+            window_identifier,
+            notify_startup,
         };
         let task = spawn_local(capture_task.run());
         Self {
@@ -187,6 +194,8 @@ struct CaptureTask {
     entry_fraction: Option<u16>,
     /// Most recent cursor placement for an incoming crossing.
     last_entry: Option<(Position, u16, Instant)>,
+    window_identifier: Arc<Mutex<Option<WindowIdentifier>>>,
+    notify_startup: Option<CancellationToken>,
 }
 
 /// A peer configured in both directions reports one crossing twice: `Leave`
@@ -245,6 +254,12 @@ impl CaptureTask {
     }
 
     async fn run(mut self) {
+        if let Some(startup) = self.notify_startup.clone() {
+            tokio::select! {
+                _ = startup.cancelled() => {}
+                _ = self.cancellation_token.cancelled() => return,
+            }
+        }
         loop {
             if let Err(e) = self.do_capture().await {
                 log::warn!("input capture exited: {e}");
@@ -269,7 +284,7 @@ impl CaptureTask {
     async fn do_capture(&mut self) -> Result<(), InputCaptureError> {
         /* allow cancelling capture request */
         let mut capture = tokio::select! {
-            r = InputCapture::new(self.backend) => r?,
+            r = InputCapture::new(self.backend, self.window_identifier.clone()) => r?,
             _ = self.cancellation_token.cancelled() => return Ok(()),
         };
 
@@ -326,16 +341,22 @@ impl CaptureTask {
 
                     match event {
                         // connection acknowlegded => set state to Sending
+                        // (a late `Ack` may arrive after the client was already left)
                         ProtoEvent::Ack(_) if self.active_client == Some(handle) && self.state == State::WaitingForAck => {
                             log::info!("client {handle} acknowledged the connection!");
                             self.state = State::Sending;
+                            self.event_tx
+                                .send(ICaptureEvent::ClientEntered(handle))
+                                .expect("channel closed");
                         }
                         // client disconnected
                         ProtoEvent::Leave(_, fraction) => {
                             // The peer's connection outlives a deleted or deactivated
                             // client, so only the active client is known to have a capture.
                             let was_active = self.active_client == Some(handle);
-                            log::info!("releasing capture: left remote client device region");
+                            if capture.active_pos().is_some() {
+                                log::info!("releasing capture: left remote client device region");
+                            }
                             self.release_capture(capture).await?;
                             if was_active {
                                 if let Some(fraction) = fraction {
@@ -436,9 +457,6 @@ impl CaptureTask {
             self.entry_fraction = fraction;
             self.state = State::WaitingForAck;
             self.active_client.replace(handle);
-            self.event_tx
-                .send(ICaptureEvent::ClientEntered(handle))
-                .expect("channel closed");
         }
 
         let opposite_pos = to_proto_pos(self.get_pos(handle).opposite());
@@ -460,22 +478,38 @@ impl CaptureTask {
             // Funnel through release_capture so the leave_hook
             // fires and active_client is cleared (without this the
             // active_client field would stay stale until the next
-            // Begin from a different handle).
-            self.release_capture(capture).await?;
+            // Begin from a different handle). The send just failed, so
+            // skip the key-up/Leave messages: they fail the same way and
+            // each logs a warning on every edge crossing.
+            self.release_capture_with(capture, false).await?;
         }
         Ok(())
     }
 
     async fn release_capture(&mut self, capture: &mut InputCapture) -> Result<(), CaptureError> {
+        self.release_capture_with(capture, true).await
+    }
+
+    async fn release_capture_with(
+        &mut self,
+        capture: &mut InputCapture,
+        notify_peer: bool,
+    ) -> Result<(), CaptureError> {
         // If we have an active client, notify them we're leaving
         if let Some(handle) = self.active_client.take() {
             // Surface the leave to the service layer so it can fire
             // the per-client leave_hook. Sent before the network
             // teardown below so we never race against the peer
-            // disappearing.
-            self.event_tx
-                .send(ICaptureEvent::ClientLeft(handle))
-                .expect("channel closed");
+            // disappearing. Without an `Ack` it was never entered.
+            if std::mem::take(&mut self.state) == State::Sending {
+                self.event_tx
+                    .send(ICaptureEvent::ClientLeft(handle))
+                    .expect("channel closed");
+            }
+            if !notify_peer {
+                capture.take_pressed_keys();
+                return capture.release().await;
+            }
             // Synthesize key-up events for every key still held in the
             // capture's pressed_keys set BEFORE sending Leave. Without
             // this, pressing the release-bind chord (typically all four
@@ -526,8 +560,10 @@ thread_local! {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum State {
+    /// waiting for connection
     #[default]
     WaitingForAck,
+    /// connected
     Sending,
 }
 

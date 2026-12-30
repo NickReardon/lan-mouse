@@ -45,17 +45,29 @@ enum LanMouseError {
 fn main() {
     // init logging
     let env = Env::default().filter_or("LAN_MOUSE_LOG_LEVEL", "info");
+    #[cfg(windows)]
+    lan_mouse::logging::init(env);
+    #[cfg(not(windows))]
     env_logger::init_from_env(env);
 
     // Keep startup dialogs and GTK on the same thread, with GTK's required stack.
     #[cfg(windows)]
-    let result = std::thread::Builder::new()
-        .name("lan-mouse".into())
-        .stack_size(8 * 1024 * 1024)
-        .spawn(run)
-        .expect("could not start launcher thread")
-        .join()
-        .expect("launcher thread panicked");
+    let result = {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("lan-mouse".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                let _ = tx.send(run());
+                // Must not return: GDK would destroy its OpenGL context while the
+                // thread exits, which deadlocks in some graphics drivers.
+                loop {
+                    std::thread::park();
+                }
+            })
+            .expect("could not start launcher thread");
+        rx.recv().expect("launcher thread panicked")
+    };
     #[cfg(not(windows))]
     let result = run();
     if let Err(e) = result {
@@ -122,7 +134,12 @@ fn run_gui() -> Result<(), LanMouseError> {
         return Ok(());
     };
     let mut command = process::Command::new(std::env::current_exe()?);
-    command.args(std::env::args_os().skip(1)).arg("daemon");
+    // The frontend reports its window id once connected; portal dialogs of the
+    // daemon are attached to that window.
+    command
+        .args(std::env::args_os().skip(1))
+        .arg("--wait-for-window")
+        .arg("daemon");
     instance::mark_internal_child(&mut command);
     let mut service = command.spawn()?;
     let ready = instance::wait_until_ready(&mut service);

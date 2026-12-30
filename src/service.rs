@@ -19,11 +19,12 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     io,
     net::{IpAddr, SocketAddr},
-    sync::{Arc, RwLock},
+    sync::{Arc, Mutex, RwLock},
     time::{Duration, Instant},
 };
 use thiserror::Error;
 use tokio::{process::Command, signal, sync::Notify};
+use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Error)]
 pub enum ServiceError {
@@ -75,6 +76,12 @@ pub struct Service {
     /// last reported identity rejection per client, to avoid repeating
     /// the same report on every reconnect attempt
     last_rejection: HashMap<ClientHandle, (String, Instant)>,
+    capture_window_id: Arc<Mutex<Option<input_capture::WindowIdentifier>>>,
+    emulation_window_id: Arc<Mutex<Option<input_emulation::WindowIdentifier>>>,
+    /// triggered once the frontend reported its window id (or that it has none);
+    /// a token instead of `Notify` so the signal is not lost if it arrives early
+    notify_window_id: Option<CancellationToken>,
+    hooks: HookCommands,
 }
 
 /// Minimum interval between repeated reports of the same rejected peer.
@@ -85,6 +92,44 @@ struct Incoming {
     fingerprint: String,
     addr: SocketAddr,
     pos: Position,
+}
+
+/// how long to wait for the frontend to report its window identifier
+/// before starting input capture / emulation without one
+const WINDOW_ID_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// `None` if there is no portal backend that could make use of the identifier
+fn to_emulation_window_id(
+    handle: Option<lan_mouse_ipc::WindowIdentifier>,
+) -> Option<input_emulation::WindowIdentifier> {
+    #[cfg(any(libei_emulation, rdp_emulation))]
+    return handle.map(|handle| match handle {
+        lan_mouse_ipc::WindowIdentifier::Wayland(handle) => {
+            input_emulation::WindowIdentifier::Wayland(handle)
+        }
+        lan_mouse_ipc::WindowIdentifier::X11(xid) => {
+            input_emulation::WindowIdentifier::X11(xid.into())
+        }
+    });
+    #[cfg(not(any(libei_emulation, rdp_emulation)))]
+    handle.and(None)
+}
+
+/// `None` if there is no portal backend that could make use of the identifier
+fn to_capture_window_id(
+    handle: Option<lan_mouse_ipc::WindowIdentifier>,
+) -> Option<input_capture::WindowIdentifier> {
+    #[cfg(libei_capture)]
+    return handle.map(|handle| match handle {
+        lan_mouse_ipc::WindowIdentifier::Wayland(handle) => {
+            input_capture::WindowIdentifier::Wayland(handle)
+        }
+        lan_mouse_ipc::WindowIdentifier::X11(xid) => {
+            input_capture::WindowIdentifier::X11(xid.into())
+        }
+    });
+    #[cfg(not(libei_capture))]
+    handle.and(None)
 }
 
 impl Service {
@@ -110,9 +155,35 @@ impl Service {
 
         // input capture + emulation
         let capture_backend = config.capture_backend().map(|b| b.into());
-        let capture = Capture::new(capture_backend, conn, config.release_bind());
+        let capture_window_id = Arc::new(Mutex::new(None));
+        let emulation_window_id = Arc::new(Mutex::new(None));
+        let notify_window_id = config.wait_for_window().then(CancellationToken::new);
+        if let Some(startup) = notify_window_id.clone() {
+            // fallback in case the frontend never reports a window id (e.g. it crashed)
+            tokio::task::spawn_local(async move {
+                tokio::select! {
+                    _ = startup.cancelled() => {}
+                    _ = tokio::time::sleep(WINDOW_ID_TIMEOUT) => {
+                        log::warn!("no window identifier received after {WINDOW_ID_TIMEOUT:?}, starting without");
+                        startup.cancel();
+                    }
+                }
+            });
+        }
+        let capture = Capture::new(
+            capture_backend,
+            conn,
+            config.release_bind(),
+            Arc::clone(&capture_window_id),
+            notify_window_id.clone(),
+        );
         let emulation_backend = config.emulation_backend().map(|b| b.into());
-        let emulation = Emulation::new(emulation_backend, listener);
+        let emulation = Emulation::new(
+            emulation_backend,
+            listener,
+            Arc::clone(&emulation_window_id),
+            notify_window_id.clone(),
+        );
 
         // create dns resolver
         let resolver = DnsResolver::new()?;
@@ -138,6 +209,10 @@ impl Service {
             shutdown_requested: false,
             identity_rx,
             last_rejection: Default::default(),
+            capture_window_id,
+            emulation_window_id,
+            notify_window_id,
+            hooks: HookCommands::default(),
         };
         Ok(service)
     }
@@ -155,6 +230,12 @@ impl Service {
             self.activate_client(handle);
         }
 
+        #[cfg(windows)]
+        let close_requested = crate::close_request::listen()?;
+        // other systems send signals
+        #[cfg(not(windows))]
+        let close_requested = CancellationToken::new();
+
         loop {
             tokio::select! {
                 request = self.frontend_listener.next() => self.handle_frontend_request(request),
@@ -165,6 +246,10 @@ impl Service {
                 event = self.identity_rx.recv() => self.handle_identity_event(event.expect("channel closed")),
                 _ = self.config.changed() => self.handle_config_change(),
                 r = signal::ctrl_c() => break r.expect("failed to wait for CTRL+C"),
+                _ = close_requested.cancelled() => {
+                    log::info!("asked to exit by the system");
+                    break;
+                }
             }
             if self.shutdown_requested {
                 break;
@@ -250,16 +335,33 @@ impl Service {
                 self.save_config();
             }
             FrontendRequest::UpdateEnterHook(handle, enter_hook) => {
-                self.update_enter_hook(handle, enter_hook)
+                self.update_enter_hook(handle, enter_hook);
+                self.save_config();
             }
             FrontendRequest::UpdateLeaveHook(handle, leave_hook) => {
-                self.update_leave_hook(handle, leave_hook)
+                self.update_leave_hook(handle, leave_hook);
+                self.save_config();
             }
             FrontendRequest::SaveConfiguration => self.save_config(),
             FrontendRequest::UpdateFingerprint(handle, fingerprint) => {
                 self.update_fingerprint(handle, fingerprint);
                 self.save_config();
             }
+            FrontendRequest::WindowIdentifier(handle) => {
+                log::info!("window identifier: {handle:?}");
+                self.update_window_identifier(handle);
+            }
+        }
+    }
+
+    fn update_window_identifier(&self, handle: Option<lan_mouse_ipc::WindowIdentifier>) {
+        // `None` clears a previous identifier, e.g. when the frontend window was closed
+        // and its handle is no longer valid
+        *self.capture_window_id.lock().unwrap() = to_capture_window_id(handle.clone());
+        *self.emulation_window_id.lock().unwrap() = to_emulation_window_id(handle);
+        // release capture / emulation even if no identifier is available
+        if let Some(ref startup) = self.notify_window_id {
+            startup.cancel();
         }
     }
 
@@ -360,8 +462,14 @@ impl Service {
             }
             EmulationEvent::PortChanged(port) => match port {
                 Ok(port) => {
+                    let changed = self.port != port;
                     self.port = port;
                     self.notify_frontend(FrontendEvent::PortChanged(port, None));
+                    // keep a port set in the window across restarts
+                    if changed {
+                        self.config.set_port(port);
+                        self.save_config();
+                    }
                 }
                 Err(e) => self
                     .notify_frontend(FrontendEvent::PortChanged(self.port, Some(format!("{e}")))),
@@ -399,6 +507,13 @@ impl Service {
                 // => notify it that its capture should be released
                 if let Some(incoming) = self.incoming_conn_info.get(&handle) {
                     self.emulation.send_leave_event(incoming.addr, fraction);
+                }
+                // the startup lookup may have failed (e.g. network / mDNS
+                // not ready yet) => retry instead of staying unreachable
+                if let Some((_, s)) = self.client_manager.get_state(handle) {
+                    if s.ips.is_empty() && !s.resolving {
+                        self.resolve(handle);
+                    }
                 }
             }
             ICaptureEvent::CaptureDisabled => {
@@ -521,12 +636,14 @@ impl Service {
     }
 
     fn add_authorized_key(&mut self, desc: String, fp: String) {
+        let fp = fp.to_lowercase();
         self.authorized_keys.write().expect("lock").insert(fp, desc);
         let keys = self.authorized_keys.read().expect("lock").clone();
         self.notify_frontend(FrontendEvent::AuthorizedUpdated(keys));
     }
 
     fn remove_authorized_key(&mut self, fp: String) {
+        let fp = fp.to_lowercase();
         self.authorized_keys.write().expect("lock").remove(&fp);
         let keys = self.authorized_keys.read().expect("lock").clone();
         self.notify_frontend(FrontendEvent::AuthorizedUpdated(keys));
@@ -588,7 +705,14 @@ impl Service {
     }
 
     fn change_port(&mut self, port: u16) {
-        if self.port != port {
+        if port == 0 {
+            // binding to port 0 would listen on a random port chosen by the OS
+            log::warn!("rejecting invalid listen port 0");
+            self.notify_frontend(FrontendEvent::PortChanged(
+                self.port,
+                Some("port 0 is not a valid listen port".into()),
+            ));
+        } else if self.port != port {
             self.emulation.request_port_change(port);
         } else {
             self.notify_frontend(FrontendEvent::PortChanged(self.port, None));
@@ -713,32 +837,93 @@ impl Service {
         self.notify_frontend(event);
     }
 
-    fn spawn_hook_command(&self, handle: ClientHandle, kind: HookKind) {
+    fn spawn_hook_command(&mut self, handle: ClientHandle, kind: HookKind) {
         let cmd = match kind {
             HookKind::Enter => self.client_manager.get_enter_cmd(handle),
             HookKind::Leave => self.client_manager.get_leave_cmd(handle),
         };
         let Some(cmd) = cmd else { return };
-        tokio::task::spawn_local(async move {
+        self.hooks.spawn(handle, kind, cmd);
+    }
+}
+
+/// how long later hooks wait for a hook to exit
+const HOOK_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Runs hooks one after the other, in the order they were spawned.
+struct HookCommands {
+    last: Option<tokio::task::JoinHandle<()>>,
+    /// A hook that takes longer keeps running, but does not hold up later hooks:
+    /// a leave hook may be what stops the program started by an enter hook.
+    timeout: Duration,
+}
+
+impl Default for HookCommands {
+    fn default() -> Self {
+        Self {
+            last: None,
+            timeout: HOOK_TIMEOUT,
+        }
+    }
+}
+
+impl HookCommands {
+    fn spawn(&mut self, handle: ClientHandle, kind: HookKind, cmd: String) {
+        // Capture the predecessor before spawning so execution follows event order,
+        // including leave/enter transitions between different clients.
+        let previous = self.last.take();
+        let timeout = self.timeout;
+        self.last = Some(tokio::task::spawn_local(async move {
+            if let Some(previous) = previous {
+                if let Err(e) = previous.await {
+                    log::warn!("previous hook task failed: {e}");
+                }
+            }
             log::info!("spawning {kind} hook for client {handle}");
-            let mut child = match Command::new("sh").arg("-c").arg(cmd.as_str()).spawn() {
+            let mut command = Command::new("sh");
+            command.arg("-c").arg(cmd.as_str());
+            // without a console to share, the shell would open its own window
+            #[cfg(windows)]
+            if !crate::logging::has_stderr() {
+                command.creation_flags(windows::Win32::System::Threading::CREATE_NO_WINDOW.0);
+            }
+            let mut child = match command.spawn() {
                 Ok(c) => c,
                 Err(e) => {
                     log::warn!("could not execute {kind} hook for client {handle}: {e}");
                     return;
                 }
             };
-            match child.wait().await {
-                Ok(s) => {
-                    if s.success() {
-                        log::info!("{kind} hook for client {handle} ({cmd}) exited successfully");
-                    } else {
-                        log::warn!("{kind} hook for client {handle} ({cmd}) exited with {s}");
-                    }
+            match tokio::time::timeout(timeout, child.wait()).await {
+                Ok(status) => log_hook_exit(handle, kind, &cmd, status),
+                Err(_) => {
+                    log::warn!(
+                        "{kind} hook for client {handle} ({cmd}) is still running after {timeout:?}, \
+                         no longer waiting for it. Add `&` to the command if it is meant to keep running."
+                    );
+                    // still log its exit
+                    tokio::task::spawn_local(async move {
+                        let status = child.wait().await;
+                        log_hook_exit(handle, kind, &cmd, status);
+                    });
                 }
-                Err(e) => log::warn!("{kind} hook for client {handle} ({cmd}): {e}"),
             }
-        });
+        }));
+    }
+}
+
+fn log_hook_exit(
+    handle: ClientHandle,
+    kind: HookKind,
+    cmd: &str,
+    status: io::Result<std::process::ExitStatus>,
+) {
+    match status {
+        Ok(s) if s.success() => {
+            log::info!("{kind} hook for client {handle} ({cmd}) exited successfully")
+        }
+        Ok(s) => log::warn!("{kind} hook for client {handle} ({cmd}) exited with {s}"),
+        Err(e) => log::warn!("{kind} hook for client {handle} ({cmd}): {e}"),
     }
 }
 
@@ -754,5 +939,117 @@ impl std::fmt::Display for HookKind {
             HookKind::Enter => f.write_str("enter"),
             HookKind::Leave => f.write_str("leave"),
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod hook_tests {
+    use super::*;
+    use std::{
+        fs,
+        path::PathBuf,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    fn hook_commands(timeout: Duration) -> HookCommands {
+        HookCommands {
+            last: None,
+            timeout,
+        }
+    }
+
+    /// long enough to never be reached, even on a busy machine
+    const NO_TIMEOUT: Duration = Duration::from_secs(60);
+
+    struct Output(PathBuf);
+
+    impl Output {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "lan-mouse-hooks-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+
+        fn command(&self, body: &str) -> String {
+            format!("{} >> '{}'", body, self.0.join("events").display())
+        }
+
+        fn read(&self) -> String {
+            fs::read_to_string(self.0.join("events")).unwrap()
+        }
+    }
+
+    impl Drop for Output {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn leave_waits_for_slow_enter() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let output = Output::new();
+                let mut hooks = hook_commands(NO_TIMEOUT);
+                hooks.spawn(
+                    0,
+                    HookKind::Enter,
+                    output.command("sleep 0.2; printf enter"),
+                );
+                hooks.spawn(0, HookKind::Leave, output.command("printf leave"));
+                hooks.last.take().unwrap().await.unwrap();
+                assert_eq!(output.read(), "enterleave");
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn failed_hook_does_not_skip_later_hooks_across_clients() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let output = Output::new();
+                let mut hooks = hook_commands(NO_TIMEOUT);
+                hooks.spawn(0, HookKind::Enter, "exit 1".into());
+                hooks.spawn(
+                    0,
+                    HookKind::Leave,
+                    output.command("sleep 0.2; printf leave0"),
+                );
+                hooks.spawn(1, HookKind::Enter, output.command("printf enter1"));
+                hooks.spawn(1, HookKind::Leave, output.command("printf leave1"));
+                hooks.last.take().unwrap().await.unwrap();
+                assert_eq!(output.read(), "leave0enter1leave1");
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn long_running_hook_does_not_block_later_hooks() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let output = Output::new();
+                let dir = output.0.display();
+                let mut hooks = hook_commands(Duration::from_millis(50));
+                // only exits once the leave hook ran (or the test is over)
+                hooks.spawn(
+                    0,
+                    HookKind::Enter,
+                    format!("while [ -d '{dir}' ] && [ ! -e '{dir}/events' ]; do sleep 0.05; done"),
+                );
+                hooks.spawn(0, HookKind::Leave, output.command("printf leave"));
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while !output.0.join("events").exists() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("leave hook did not run");
+            })
+            .await;
     }
 }

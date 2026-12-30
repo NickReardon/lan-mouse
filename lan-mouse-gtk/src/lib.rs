@@ -52,7 +52,9 @@ pub(crate) fn local_commit_str() -> String {
         .to_string()
 }
 
-use lan_mouse_ipc::FrontendEvent;
+#[cfg(wayland_window_id)]
+use lan_mouse_ipc::WindowIdentifier;
+use lan_mouse_ipc::{FrontendEvent, FrontendRequest};
 
 use adw::Application;
 use gtk::{IconTheme, gdk::Display, glib::clone, prelude::*};
@@ -60,6 +62,11 @@ use gtk::{gio, glib, prelude::ApplicationExt};
 
 use self::client_object::ClientObject;
 use self::key_object::KeyObject;
+
+#[cfg(wayland_window_id)]
+use gdk4_wayland::WaylandToplevel;
+#[cfg(wayland_window_id)]
+use std::{cell::RefCell, rc::Rc};
 
 use thiserror::Error;
 
@@ -158,6 +165,9 @@ fn gtk_main(
         install_macos_gtk_log_filter();
     }
 
+    #[cfg(windows)]
+    forward_glib_logs();
+
     gio::resources_register_include!("lan-mouse.gresource").expect("Failed to register resources.");
 
     let app = Application::builder()
@@ -183,6 +193,30 @@ fn gtk_main(
 
     let args: Vec<&'static str> = vec![];
     app.run_with_args(&args)
+}
+
+/// GLib writes to the stderr of the C runtime, which does not exist in an
+/// application without a console.
+#[cfg(windows)]
+fn forward_glib_logs() {
+    glib::log_set_writer_func(|level, fields| {
+        let field = |key| {
+            fields
+                .iter()
+                .find(|f| f.key() == key)
+                .and_then(|f| f.value_str())
+        };
+        let level = match level {
+            glib::LogLevel::Error | glib::LogLevel::Critical => log::Level::Error,
+            glib::LogLevel::Warning => log::Level::Warn,
+            glib::LogLevel::Message => log::Level::Info,
+            // GLib hides these by default
+            glib::LogLevel::Info | glib::LogLevel::Debug => log::Level::Trace,
+        };
+        let domain = field("GLIB_DOMAIN").unwrap_or("GLib");
+        log::log!(target: domain, level, "{}", field("MESSAGE").unwrap_or_default());
+        glib::LogWriterOutput::Handled
+    });
 }
 
 #[cfg(target_os = "macos")]
@@ -362,6 +396,64 @@ fn build_ui(
             }
         });
     }
+
+    // export TopLevel handle and send it to the service so that it can put the InputCapture / RemoteDesktop
+    // windows on top of it using xdg-foreign.
+    // The service waits for this request before creating capture / emulation, so a
+    // request must be sent on every path (`None` if no handle can be provided).
+    #[cfg(wayland_window_id)]
+    let exported_toplevel: Rc<RefCell<Option<WaylandToplevel>>> = Default::default();
+    #[cfg(wayland_window_id)]
+    window.connect_show(clone!(
+        #[strong]
+        exported_toplevel,
+        move |window| {
+            // needs the surface so we have to present first!
+            let toplevel = window
+                .surface()
+                .filter(|s| s.display().backend().is_wayland())
+                .and_then(|s| s.downcast::<WaylandToplevel>().ok());
+            let Some(toplevel) = toplevel else {
+                window.request(FrontendRequest::WindowIdentifier(None));
+                return;
+            };
+            let window = window.clone();
+            let exported_toplevel = exported_toplevel.clone();
+            toplevel.export_handle(move |toplevel, handle| {
+                let id = match handle {
+                    // window was closed before the export completed
+                    Ok(_) if !window.is_mapped() => {
+                        toplevel.unexport_handle();
+                        None
+                    }
+                    Ok(handle) => {
+                        exported_toplevel.replace(Some(toplevel.clone()));
+                        Some(WindowIdentifier::Wayland(handle.to_string()))
+                    }
+                    Err(e) => {
+                        log::warn!("failed to export toplevel handle: {e}");
+                        None
+                    }
+                };
+                window.request(FrontendRequest::WindowIdentifier(id));
+            });
+        }
+    ));
+    // The handle has to stay exported while a dialog may be attached to it, i.e. for as
+    // long as the window is mapped. `unmap` is emitted when the window is hidden as well as
+    // when it is destroyed (`hide` is not emitted in the latter case).
+    #[cfg(wayland_window_id)]
+    window.connect_unmap(move |window| {
+        // must only be called if the handle is actually exported
+        if let Some(toplevel) = exported_toplevel.take() {
+            toplevel.unexport_handle();
+            // the handle is invalid from now on -> make the service forget it
+            window.request(FrontendRequest::WindowIdentifier(None));
+        }
+    });
+    // no window identifier available on this platform -> release the service right away
+    #[cfg(not(wayland_window_id))]
+    window.request(FrontendRequest::WindowIdentifier(None));
 
     glib::spawn_future_local(clone!(
         #[weak]

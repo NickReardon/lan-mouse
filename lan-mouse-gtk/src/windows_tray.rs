@@ -14,7 +14,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSMICON,
 
 use crate::window::Window;
 
-/// Icon resource ordinal from build-aux/windows/lan-mouse.rc.
+/// Icon resource ordinal that `build.rs` embeds build-aux/lan-mouse.ico under.
 const ICON_RESOURCE: u16 = 1;
 const OPEN: &str = "open";
 const QUIT: &str = "quit";

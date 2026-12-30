@@ -6,7 +6,7 @@ use thiserror::Error;
 
 use lan_mouse_ipc::{
     ClientHandle, ConnectionError, FrontendEvent, FrontendRequest, InvalidFingerprint, IpcError,
-    Position, connect_async, normalize_fingerprint,
+    Position, connect_async, finish, normalize_fingerprint,
 };
 
 #[derive(Debug, Error)]
@@ -213,5 +213,6 @@ async fn execute(cmd: CliSubcommand) -> Result<(), CliError> {
         }
         CliSubcommand::SaveConfig => tx.request(FrontendRequest::SaveConfiguration).await?,
     }
+    finish(rx, tx).await?;
     Ok(())
 }

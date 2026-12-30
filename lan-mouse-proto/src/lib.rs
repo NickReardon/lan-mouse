@@ -24,7 +24,7 @@ pub enum ProtocolError {
 }
 
 /// Position of a client
-#[derive(Clone, Copy, Debug, TryFromPrimitive, IntoPrimitive)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, TryFromPrimitive, IntoPrimitive)]
 #[repr(u8)]
 pub enum Position {
     Left,
@@ -46,7 +46,7 @@ impl Display for Position {
 }
 
 /// main lan-mouse protocol event type
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ProtoEvent {
     /// notify a client that the cursor entered its region at the given position
     /// [`ProtoEvent::Ack`] with the same serial is used for synchronization between devices
@@ -64,13 +64,15 @@ pub enum ProtoEvent {
     /// Response to [`ProtoEvent::Ping`], true if emulation is enabled / available
     Pong(bool),
     /// Build identification for the sending peer. Sent by the
-    /// connect side once after the connection authenticates, and
-    /// echoed back by the listen side in reply, so each end can
+    /// listen side once after the connection authenticates, and
+    /// answered once by the connect side, so each end can
     /// display the peer's build hash and warn (soft) on mismatch.
     /// `commit` is the 8-byte ASCII short commit hash from
-    /// `shadow_rs`'s `SHORT_COMMIT`. Old peers that don't
-    /// recognize the event type silently skip it per the
-    /// forward-compat handling in the receive loop.
+    /// `shadow_rs`'s `SHORT_COMMIT`.
+    ///
+    /// The connect side must never send this unprompted: the listen
+    /// side of v0.11.0 drops the connection on unknown event types,
+    /// while its connect side skips them.
     Hello { commit: [u8; 8] },
 }
 
@@ -339,56 +341,4 @@ fn encode_fraction(buf: &mut &mut [u8], len: &mut usize, fraction: Option<u16>) 
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn handoffs_round_trip_coordinates_on_every_edge() {
-        for pos in [
-            Position::Left,
-            Position::Right,
-            Position::Top,
-            Position::Bottom,
-        ] {
-            for fraction in [None, Some(0), Some(6553), Some(u16::MAX)] {
-                let (bytes, len) = ProtoEvent::Enter(pos, fraction).into();
-                assert_eq!(len, if fraction.is_some() { 5 } else { 2 });
-                assert_eq!(&bytes[..2], &[EventType::Enter as u8, pos as u8]);
-                match ProtoEvent::try_from(bytes).unwrap() {
-                    ProtoEvent::Enter(decoded_pos, decoded_fraction) => {
-                        assert_eq!(decoded_pos as u8, pos as u8);
-                        assert_eq!(decoded_fraction, fraction);
-                    }
-                    other => panic!("unexpected {other}"),
-                }
-                let (bytes, len) = ProtoEvent::Leave(42, fraction).into();
-                assert_eq!(len, if fraction.is_some() { 8 } else { 5 });
-                match ProtoEvent::try_from(bytes).unwrap() {
-                    ProtoEvent::Leave(serial, decoded_fraction) => {
-                        assert_eq!(serial, 42);
-                        assert_eq!(decoded_fraction, fraction);
-                    }
-                    other => panic!("unexpected {other}"),
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn legacy_handoffs_have_no_coordinate() {
-        let mut bytes = [0; MAX_EVENT_SIZE];
-        bytes[0] = EventType::Enter as u8;
-        bytes[1] = Position::Bottom as u8;
-        assert!(matches!(
-            ProtoEvent::try_from(bytes),
-            Ok(ProtoEvent::Enter(Position::Bottom, None))
-        ));
-        bytes.fill(0);
-        bytes[0] = EventType::Leave as u8;
-        bytes[4] = 17;
-        assert!(matches!(
-            ProtoEvent::try_from(bytes),
-            Ok(ProtoEvent::Leave(17, None))
-        ));
-    }
-}
+mod tests;
