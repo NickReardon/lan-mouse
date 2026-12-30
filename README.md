@@ -94,7 +94,7 @@ follow the macOS launch and Accessibility permission instructions below.
 Version tags matching `v*` (for example, `v0.11.1`) run the GitHub build
 workflows. Ordinary branch pushes and pull requests do not start builds.
 The Release workflow also accepts manual requests for branch test packages;
-manual runs upload artifacts without publishing a release.
+manual runs upload artifacts without publishing a release, and skip Intel Macs.
 
 When ready to publish, tag the intended release commit and push that tag. The
 **Release** workflow builds the apps and publishes the downloads for that tag.

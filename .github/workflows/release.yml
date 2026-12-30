@@ -32,7 +32,10 @@ jobs:
         cargo build --release
         cp target/release/lan-mouse lan-mouse-linux-x86_64
     - name: Install cargo bundle
-      run: cargo install --locked cargo-bundle
+      # Downloads a prebuilt binary; compiling it takes 4 to 6 minutes.
+      uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
+      with:
+        tool: cargo-bundle@0.12.0
     - name: Bundle
       run: |
         cargo bundle --release
@@ -61,7 +64,10 @@ jobs:
         cargo build --release
         cp target/release/lan-mouse lan-mouse-linux-arm64
     - name: Install cargo bundle
-      run: cargo install --locked cargo-bundle
+      # Downloads a prebuilt binary; compiling it takes 4 to 6 minutes.
+      uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
+      with:
+        tool: cargo-bundle@0.12.0
     - name: Bundle
       run: |
         cargo bundle --release
@@ -148,19 +154,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: intel
-            arch: x86_64
-            target: x86_64-apple-darwin
-            conda-platform: osx-64
-          - name: arm64
-            arch: arm64
-            target: aarch64-apple-darwin
-            conda-platform: osx-arm64
+        # Manual test builds skip Intel; version tags build both.
+        name: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["arm64"]' || '["intel", "arm64"]') }}
     env:
-      ARCH: ${{ matrix.arch }}
-      TARGET: ${{ matrix.target }}
-      BUNDLE: target/${{ matrix.target }}/release/bundle/osx
+      ARCH: ${{ matrix.name == 'intel' && 'x86_64' || 'arm64' }}
+      TARGET: ${{ matrix.name == 'intel' && 'x86_64-apple-darwin' || 'aarch64-apple-darwin' }}
+      BUNDLE: target/${{ matrix.name == 'intel' && 'x86_64-apple-darwin' || 'aarch64-apple-darwin' }}/release/bundle/osx
       ZIP: lan-mouse-macos-${{ matrix.name }}.zip
     steps:
     - uses: actions/checkout@v6
@@ -169,12 +168,12 @@ jobs:
       # Intel build's build scripts, which link gio on the host
       run: brew install pkgconf glib
     - name: Install Rosetta
-      if: matrix.arch == 'x86_64'
+      if: matrix.name == 'intel'
       # x86_64 post-link scripts in conda packages and the smoke test need it
       run: softwareupdate --install-rosetta --agree-to-license
     - name: Install GTK from conda-forge
       env:
-        CONDA_PLATFORM: ${{ matrix.conda-platform }}
+        CONDA_PLATFORM: ${{ matrix.name == 'intel' && 'osx-64' || 'osx-arm64' }}
       run: |
         mkdir -p "$RUNNER_TEMP/micromamba"
         curl -Ls https://micro.mamba.pm/api/micromamba/osx-arm64/latest \
@@ -204,7 +203,10 @@ jobs:
         export DYLD_FALLBACK_LIBRARY_PATH="$GTK_PREFIX/lib:/usr/local/lib:/usr/lib"
         cargo build --release --target "$TARGET"
     - name: Install cargo bundle
-      run: cargo install --locked cargo-bundle
+      # Downloads a prebuilt binary; compiling it takes 4 to 6 minutes.
+      uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
+      with:
+        tool: cargo-bundle@0.12.0
     - name: Bundle
       run: |
         # Some build scripts run again, see above.
