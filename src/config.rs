@@ -80,6 +80,8 @@ struct TomlClient {
     position: Option<Position>,
     /// id of a monitor or [`ALL_MONITORS`]
     monitor: Option<String>,
+    /// see [`lan_mouse_ipc::ClientConfig::pos_changed`]
+    position_changed: Option<u64>,
     activate_on_startup: Option<bool>,
     enter_hook: Option<String>,
     leave_hook: Option<String>,
@@ -290,6 +292,7 @@ pub struct ConfigClient {
     pub port: u16,
     pub pos: Position,
     pub monitor: MonitorChoice,
+    pub pos_changed: u64,
     pub active: bool,
     pub enter_hook: Option<String>,
     pub leave_hook: Option<String>,
@@ -331,6 +334,7 @@ impl From<TomlClient> for ConfigClient {
         let port = toml.port.unwrap_or(DEFAULT_PORT);
         let pos = toml.position.unwrap_or_default();
         let monitor = config_monitor(toml.monitor);
+        let pos_changed = toml.position_changed.unwrap_or_default();
         let fingerprint = config_fingerprint(toml.fingerprint);
         Self {
             ips,
@@ -338,6 +342,7 @@ impl From<TomlClient> for ConfigClient {
             port,
             pos,
             monitor,
+            pos_changed,
             active,
             enter_hook,
             leave_hook,
@@ -364,6 +369,7 @@ impl From<ConfigClient> for TomlClient {
             MonitorChoice::Desktop => Some(ALL_MONITORS.into()),
             MonitorChoice::Monitor(id) => Some(id),
         };
+        let position_changed = Some(client.pos_changed).filter(|&changed| changed != 0);
         let activate_on_startup = if client.active { Some(true) } else { None };
         let enter_hook = client.enter_hook;
         let leave_hook = client.leave_hook;
@@ -375,6 +381,7 @@ impl From<ConfigClient> for TomlClient {
             port,
             position,
             monitor,
+            position_changed,
             activate_on_startup,
             enter_hook,
             leave_hook,

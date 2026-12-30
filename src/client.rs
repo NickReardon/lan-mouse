@@ -5,9 +5,19 @@ use std::{
     rc::Rc,
 };
 
-use lan_mouse_ipc::{ClientConfig, ClientHandle, ClientState, Placement};
+use lan_mouse_ipc::{ClientConfig, ClientHandle, ClientState, Placement, Position};
 
 use crate::config::ConfigClient;
+use lan_mouse_proto::ProtoEvent;
+
+pub(crate) fn to_proto_pos(pos: Position) -> lan_mouse_proto::Position {
+    match pos {
+        Position::Left => lan_mouse_proto::Position::Left,
+        Position::Right => lan_mouse_proto::Position::Right,
+        Position::Top => lan_mouse_proto::Position::Top,
+        Position::Bottom => lan_mouse_proto::Position::Bottom,
+    }
+}
 
 /// Where and to whom an outgoing connection is made. A handshake result is
 /// only applied to a client whose target is unchanged when the handshake
@@ -41,6 +51,7 @@ impl ClientManager {
             port: config_client.port,
             pos: config_client.pos,
             monitor: config_client.monitor,
+            pos_changed: config_client.pos_changed,
             cmd: config_client.enter_hook,
             leave_cmd: config_client.leave_hook,
             fingerprint: config_client.fingerprint,
@@ -249,6 +260,49 @@ impl ClientManager {
         moved
     }
 
+    /// The only client with this certificate. Positions are not synced for a
+    /// device that is reached from several sides: there is no telling which one
+    /// a position is about.
+    pub(crate) fn only_client_of(&self, fingerprint: &str) -> Option<ClientHandle> {
+        let clients = self.clients.borrow();
+        let mut of_peer = clients
+            .iter()
+            .filter(|(_, (c, _))| c.fingerprint.as_deref() == Some(fingerprint))
+            .map(|(&handle, _)| handle);
+        of_peer.next().filter(|_| of_peer.next().is_none())
+    }
+
+    /// The position to tell a peer, if it was ever changed and is in use.
+    pub(crate) fn placed_event(&self, fingerprint: &str) -> Option<ProtoEvent> {
+        let handle = self.only_client_of(fingerprint)?;
+        let (c, s) = self.get_state(handle)?;
+        (s.active && c.pos_changed != 0).then(|| ProtoEvent::Placed {
+            pos: to_proto_pos(c.pos),
+            changed: c.pos_changed,
+        })
+    }
+
+    /// The same for an outgoing connection. `None` until the peer sent a
+    /// `Hello`, older ones can not handle the event.
+    pub(crate) fn placed_event_for(&self, handle: ClientHandle) -> Option<ProtoEvent> {
+        let (c, s) = self.get_state(handle)?;
+        s.peer_commit?;
+        self.placed_event(c.fingerprint.as_deref()?)
+    }
+
+    pub(crate) fn pos_changed(&self, handle: ClientHandle) -> Option<u64> {
+        self.clients
+            .borrow()
+            .get(&handle)
+            .map(|(c, _)| c.pos_changed)
+    }
+
+    pub(crate) fn set_pos_changed(&self, handle: ClientHandle, changed: u64) {
+        if let Some((c, _)) = self.clients.borrow_mut().get_mut(&handle) {
+            c.pos_changed = changed;
+        }
+    }
+
     /// update the enter hook command of the client
     pub(crate) fn set_enter_hook(&self, handle: ClientHandle, enter_hook: Option<String>) {
         if let Some((c, _s)) = self.clients.borrow_mut().get_mut(&handle) {
@@ -390,7 +444,7 @@ impl ClientManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lan_mouse_ipc::{MonitorChoice, Position};
+    use lan_mouse_ipc::MonitorChoice;
 
     fn at(pos: Position) -> Placement {
         Placement {
@@ -433,6 +487,34 @@ mod tests {
         ]);
         assert!(moved.is_empty());
         assert_eq!(manager.get_placement(inactive), Some(at(Position::Top)));
+    }
+
+    #[test]
+    fn position_is_told_only_to_the_device_it_is_about() {
+        let manager = ClientManager::default();
+        let handle = client(&manager, Position::Left, true);
+        manager.set_fingerprint(handle, Some("aa".into()));
+        // never changed, both sides may differ on purpose
+        assert_eq!(manager.placed_event("aa"), None);
+        manager.set_pos_changed(handle, 7);
+        let placed = Some(ProtoEvent::Placed {
+            pos: lan_mouse_proto::Position::Left,
+            changed: 7,
+        });
+        assert_eq!(manager.placed_event("aa"), placed);
+        assert_eq!(manager.placed_event("bb"), None);
+        // not before the peer is known to handle it
+        assert_eq!(manager.placed_event_for(handle), None);
+        manager.set_peer_commit(handle, Some(*b"deadbeef"));
+        assert_eq!(manager.placed_event_for(handle), placed);
+
+        manager.deactivate_client(handle);
+        assert_eq!(manager.placed_event("aa"), None);
+        manager.activate_client(handle);
+        // the same device at a second side
+        let other = client(&manager, Position::Right, true);
+        manager.set_fingerprint(other, Some("aa".into()));
+        assert_eq!(manager.placed_event("aa"), None);
     }
 
     #[test]

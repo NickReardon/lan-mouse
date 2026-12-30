@@ -427,8 +427,11 @@ the primary monitor, or the outermost one if that edge is not free, unless
 another device is there already. On Linux and macOS, all monitors are treated as
 one.
 
-The arrangement applies to this device only: to also control it *from* the other
-device, set the opposite edge there.
+If the other device has this one in its connections too, it places this one on
+the opposite side, as soon as both are connected. If both were changed in the
+meantime, the later change wins. A device that has to make room there is swapped,
+but does not learn about it. This needs a version that supports it on both
+devices. Which monitor is used is up to each device.
 
 Authorized devices can be persisted using the configuration file (see [Configuration](#configuration)).
 

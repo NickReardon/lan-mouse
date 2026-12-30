@@ -68,6 +68,8 @@ enum CaptureRequest {
     Create(CaptureHandle, ScreenEdge, CaptureType),
     /// destory a capture client
     Destroy(CaptureHandle),
+    /// connect to a client in the background
+    Connect(CaptureHandle),
     /// reenable input capture
     Reenable,
     /// set release bind
@@ -126,6 +128,13 @@ impl Capture {
     pub(crate) fn create(&self, handle: CaptureHandle, pos: ScreenEdge, capture_type: CaptureType) {
         self.request_tx
             .send(CaptureRequest::Create(handle, pos, capture_type))
+            .expect("channel closed");
+    }
+
+    /// Connect to the client if it is not connected, without entering it.
+    pub(crate) fn connect(&self, handle: CaptureHandle) {
+        self.request_tx
+            .send(CaptureRequest::Connect(handle))
             .expect("channel closed");
     }
 
@@ -264,7 +273,7 @@ impl CaptureTask {
                         CaptureRequest::Reenable => break,
                         CaptureRequest::Create(h, p, t) => self.add_capture(h, p, t),
                         CaptureRequest::Destroy(h) => self.remove_capture(h),
-                        CaptureRequest::Release | CaptureRequest::ReleaseAt(..) => { /* nothing to do */ }
+                        CaptureRequest::Release | CaptureRequest::ReleaseAt(..) | CaptureRequest::Connect(_) => { /* nothing to do */ }
                         CaptureRequest::SetReleaseBind(bind) => {
                             self.release_bind.borrow_mut().clone_from(&bind);
                         }
@@ -370,6 +379,12 @@ impl CaptureTask {
                         let result = self.place_entry(capture, pos, fraction).await;
                         let _ = done.send(result.is_ok());
                         result?;
+                    }
+                    CaptureRequest::Connect(h) => {
+                        // fails if it has to connect first, which goes on in the background
+                        if let Err(e) = self.conn.send(ProtoEvent::Ping, h).await {
+                            log::debug!("client {h}: {e}");
+                        }
                     }
                     CaptureRequest::Create(h, p, t) => {
                         self.add_capture(h, p, t);
