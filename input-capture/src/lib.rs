@@ -180,6 +180,7 @@ impl InputCapture {
             .expect("no position for this handle");
 
         log::debug!("destroying capture {id} @ {pos}");
+        self.pending.retain(|&(handle, _)| handle != id);
         let remaining = self.position_map.get_mut(&pos).expect("id vector");
         remaining.retain(|&i| i != id);
 
@@ -438,6 +439,26 @@ mod tests {
         async fn terminate(&mut self) -> Result<(), CaptureError> {
             Ok(())
         }
+    }
+
+    #[tokio::test]
+    async fn destroy_only_discards_pending_events_for_that_handle() {
+        let mut capture = InputCapture::new(Some(Backend::Dummy), Default::default())
+            .await
+            .unwrap();
+        for id in 1..=3 {
+            capture.create(id, Position::Left).await.unwrap();
+        }
+        assert_eq!(
+            capture.next().await.unwrap().unwrap(),
+            (1, CaptureEvent::Begin)
+        );
+        capture.destroy(2).await.unwrap();
+        assert_eq!(
+            capture.next().await.unwrap().unwrap(),
+            (3, CaptureEvent::Begin)
+        );
+        assert!(capture.pending.is_empty());
     }
 
     #[tokio::test]
