@@ -2,7 +2,7 @@ use crate::config::local_commit;
 use crate::listen::{LanMouseListener, ListenEvent, ListenerCreationError};
 use futures::StreamExt;
 use input_emulation::{EmulationHandle, InputEmulation, InputEmulationError, WindowIdentifier};
-use input_event::Event;
+use input_event::{Event, KeyboardEvent, PointerEvent};
 use lan_mouse_proto::{Position, ProtoEvent};
 use local_channel::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -149,10 +149,41 @@ struct ListenTask {
     event_tx: Sender<EmulationEvent>,
 }
 
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(1);
+
+fn release_owner(
+    owners: &mut HashMap<EmulationHandle, SocketAddr>,
+    handle: EmulationHandle,
+    addr: SocketAddr,
+) -> bool {
+    if owners.get(&handle) != Some(&addr) {
+        return false;
+    }
+    owners.remove(&handle);
+    true
+}
+
+// A previous connection can still be flushing releases before Leave.
+fn is_release(event: Event) -> bool {
+    matches!(
+        event,
+        Event::Keyboard(KeyboardEvent::Key { state: 0, .. })
+            | Event::Pointer(PointerEvent::Button { state: 0, .. })
+            | Event::Keyboard(KeyboardEvent::Modifiers {
+                depressed: 0,
+                latched: 0,
+                locked: 0,
+                group: 0,
+            })
+    )
+}
+
 impl ListenTask {
     async fn run(mut self) {
         let mut interval = tokio::time::interval(Duration::from_secs(5));
         let mut last_response = HashMap::new();
+        // Pings keep a connection alive but never transfer its device.
+        let mut owners = HashMap::new();
         let mut rejected_connections = HashMap::new();
         // false while cursor placement is pending, true once ready.
         let mut entered = HashMap::new();
@@ -178,10 +209,23 @@ impl ListenTask {
                             }
                             ProtoEvent::Leave(..) => {
                                 entered.remove(&addr);
-                                self.emulation_proxy.remove(handle);
+                                if release_owner(&mut owners, handle, addr) {
+                                    self.emulation_proxy.remove(handle);
+                                }
                                 self.listener.reply(addr, ProtoEvent::Ack(0)).await;
                             }
-                            ProtoEvent::Input(event) => self.emulation_proxy.consume(event, handle),
+                            ProtoEvent::Input(event) => {
+                                if owners.get(&handle) != Some(&addr) {
+                                    if is_release(event) {
+                                        continue;
+                                    }
+                                    if owners.insert(handle, addr).is_some() {
+                                        // Clear old presses before the new sender's first input.
+                                        self.emulation_proxy.remove(handle);
+                                    }
+                                }
+                                self.emulation_proxy.consume(event, handle);
+                            }
                             ProtoEvent::Ping => self.listener.reply(addr, ProtoEvent::Pong(self.emulation_proxy.emulation_active.get())).await,
                             // Peer's version handshake reply (or proactive Hello
                             // from an older main build). We already sent our own
@@ -194,9 +238,19 @@ impl ListenTask {
                         }
                     }
                     Some(ListenEvent::Accept { addr, handle, fingerprint }) => {
-                        // release what the peer still held when its last connection
-                        // dropped, its timeout no longer does once this one is active
-                        self.emulation_proxy.remove(handle);
+                        if let Some(&owner) = owners.get(&handle) {
+                            let expired = last_response.get(&owner)
+                                .is_none_or(|(last, _)| last.elapsed() > RESPONSE_TIMEOUT);
+                            if owner == addr || expired
+                                || self.listener.get_certificate_fingerprint(owner).await.is_none()
+                            {
+                                owners.remove(&handle);
+                                self.emulation_proxy.remove(handle);
+                            }
+                        }
+                        // Even a pre-created device with no input needs timeout cleanup.
+                        last_response.insert(addr, (Instant::now(), handle));
+                        owners.entry(handle).or_insert(addr);
                         // some backends need time to set up a client's devices
                         self.emulation_proxy.create(handle);
                         // Initiate the version handshake from the listen side: v0.11.0
@@ -230,7 +284,9 @@ impl ListenTask {
                         entered.remove(&addr);
                         // a peer that timed out was already released
                         if let Some(&(_, handle)) = last_response.get(&addr) {
-                            self.emulation_proxy.remove(handle);
+                            if release_owner(&mut owners, handle, addr) {
+                                self.emulation_proxy.remove(handle);
+                            }
                         }
                         self.listener.reply(addr, ProtoEvent::Leave(0, fraction)).await;
                     },
@@ -243,7 +299,7 @@ impl ListenTask {
                 },
                 _ = interval.tick() => {
                     let timed_out: Vec<_> = last_response
-                        .extract_if(|_, (instant, _)| instant.elapsed() > Duration::from_secs(1))
+                        .extract_if(|_, (instant, _)| instant.elapsed() > RESPONSE_TIMEOUT)
                         .collect();
                     for (addr, (_, handle)) in timed_out {
                         entered.remove(&addr);
@@ -505,5 +561,27 @@ impl<T> Drop for DropGuard<T> {
         self.tx
             .send(self.on_drop.take().expect("item"))
             .expect("channel closed");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    const FIRST: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1001);
+    const SECOND: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1002);
+
+    #[test]
+    fn stale_barrier_or_leave_cannot_release_the_input_owner() {
+        let mut owners = HashMap::from([(7, SECOND)]);
+        assert!(!release_owner(&mut owners, 7, FIRST));
+        assert_eq!(owners.get(&7), Some(&SECOND));
+        assert!(release_owner(&mut owners, 7, SECOND));
+        assert!(is_release(Event::Keyboard(KeyboardEvent::Key {
+            time: 0,
+            key: 30,
+            state: 0,
+        })));
     }
 }
