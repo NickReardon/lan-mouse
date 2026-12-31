@@ -51,6 +51,7 @@ use input_event::{
 
 use crate::MonitorInfo;
 
+use super::edge_light::{EdgeLight, Glow};
 use super::{CaptureEvent, ScreenEdge};
 
 pub(crate) struct EventThread {
@@ -156,6 +157,8 @@ thread_local! {
     static ACTIVE_CLIENT: Cell<Option<ScreenEdge>> = const { Cell::new(None) };
     /// push needed to cross an edge
     static RESISTANCE: Cell<Resistance> = const { Cell::new(Resistance::new(0.0)) };
+    /// glow where the cursor crosses, if available
+    static LIGHT: RefCell<Option<EdgeLight>> = const { RefCell::new(None) };
     /// input event channel
     static EVENT_TX: RefCell<Option<Sender<(ScreenEdge, CaptureEvent)>>> = const { RefCell::new(None) };
     /// position of barrier entry
@@ -177,6 +180,14 @@ thread_local! {
     /// captured events Windows let through anyway (hook timed out), and their distance
     static LEAKS: Cell<(u64, i64, i64)> = const { Cell::new((0, 0, 0)) };
     static LAST_LEAK_LOG: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+fn show_light(glow: Glow) {
+    LIGHT.with_borrow(|light| {
+        if let Some(light) = light {
+            light.show(glow);
+        }
+    });
 }
 
 /// Live cursor position in physical pixels, the unit of `MSLLHOOKSTRUCT.pt`.
@@ -315,6 +326,8 @@ fn start_routine(
     let kybrd_proc: HOOKPROC = Some(kybrd_proc);
     let window_proc: WNDPROC = Some(window_proc);
 
+    LIGHT.set(EdgeLight::start());
+
     /* register hooks */
     unsafe {
         let _ = SetWindowsHookExW(WH_MOUSE_LL, mouse_proc, None, 0).unwrap();
@@ -399,6 +412,7 @@ fn start_routine(
             }
         }
     }
+    LIGHT.take();
 }
 
 fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
@@ -432,9 +446,15 @@ fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
             let i = edge::crossed(displays, &edges, prev, curr)?;
             let from = displays.iter().find(|d| d.rect.contains(prev))?.rect;
             let mut resistance = RESISTANCE.get();
-            let crosses = resistance.push(edges[i], from, curr, mouse_low_level.time);
+            let pushed = resistance.push(edges[i], from, curr, mouse_low_level.time);
             RESISTANCE.set(resistance);
-            crosses.then(|| clients[i])
+            show_light(Glow {
+                monitor: from,
+                edge: clients[i].pos.edge(),
+                at: from.clamp(curr),
+                level: pushed,
+            });
+            (pushed >= 1.0).then(|| clients[i])
         });
         if entered.is_none() {
             let (x, y) = edge::held_back(displays, prev, curr);
@@ -949,7 +969,22 @@ fn update_clients(request: ClientUpdate) {
                     "no desktop display for cursor entry",
                 )))
             };
+            let placed = result.is_ok();
             let _ = done.send(result);
+            // after the reply, which the crossing waits for
+            if let (true, Some(at)) = (placed, point) {
+                let monitor = DISPLAYS.with_borrow(|(displays, _)| {
+                    displays.iter().map(|d| d.rect).find(|r| r.contains(at))
+                });
+                if let Some(monitor) = monitor {
+                    show_light(Glow {
+                        monitor,
+                        edge: pos.pos.edge(),
+                        at,
+                        level: 1.0,
+                    });
+                }
+            }
         }
         ClientUpdate::SetEdgeResistance(distance) => {
             log::info!("edge resistance: {distance} px");

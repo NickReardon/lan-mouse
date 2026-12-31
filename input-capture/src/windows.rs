@@ -9,6 +9,7 @@ use tokio::sync::mpsc::{Receiver, channel};
 
 use super::{Capture, CaptureError, CaptureEvent, ScreenEdge};
 
+mod edge_light;
 mod event_thread;
 
 pub(crate) use event_thread::monitors;

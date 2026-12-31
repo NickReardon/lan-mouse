@@ -93,15 +93,15 @@ impl Resistance {
     }
 
     /// Add a motion past `edge` that is held back at `from` instead of reaching
-    /// `curr`. `time` is in milliseconds and may wrap around. Returns whether
-    /// the push is now far enough to cross.
+    /// `curr`. `time` is in milliseconds and may wrap around. Returns the
+    /// part of the needed push that is done, which is 1 when it crosses.
     pub fn push(
         &mut self,
         edge: (Edge, Attachment),
         from: Rect,
         curr: (f64, f64),
         time: u32,
-    ) -> bool {
+    ) -> f64 {
         let held = from.clamp(curr);
         let motion = match edge.0 {
             Edge::Left | Edge::Right => (curr.0 - held.0).abs(),
@@ -118,7 +118,11 @@ impl Resistance {
             distance,
             time,
         });
-        crosses
+        if crosses {
+            1.0
+        } else {
+            distance / self.distance
+        }
     }
 
     /// Start over, e.g. after the cursor was placed somewhere else.
@@ -541,7 +545,7 @@ mod tests {
     fn push_right(resistance: &mut Resistance, pixels: f64, time: u32) -> bool {
         let main = side_by_side()[MAIN].rect;
         let curr = (main.right - 1. + pixels, 100.);
-        resistance.push((Edge::Right, Attachment::Auto), main, curr, time)
+        resistance.push((Edge::Right, Attachment::Auto), main, curr, time) >= 1.0
     }
 
     #[test]
@@ -574,7 +578,7 @@ mod tests {
         let main = side_by_side()[MAIN].rect;
         assert!(!push_right(&mut resistance, 40., 0));
         let up = (Edge::Top, Attachment::Auto);
-        assert!(!resistance.push(up, main, (100., -40.), 10));
+        assert!(resistance.push(up, main, (100., -40.), 10) < 1.0);
     }
 
     #[test]
@@ -584,7 +588,7 @@ mod tests {
         let edge = (Edge::Right, Attachment::Auto);
         for i in 0..40 {
             let curr = (main.right, 100. + f64::from(i) * 20.);
-            assert!(!resistance.push(edge, main, curr, i as u32));
+            assert!(resistance.push(edge, main, curr, i as u32) < 1.0);
         }
     }
 
