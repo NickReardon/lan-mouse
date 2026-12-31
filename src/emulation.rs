@@ -163,6 +163,19 @@ fn release_owner(
     true
 }
 
+fn timed_out_connections(
+    last_response: &mut HashMap<SocketAddr, (Instant, EmulationHandle)>,
+    owners: &mut HashMap<EmulationHandle, SocketAddr>,
+) -> Vec<(SocketAddr, Option<EmulationHandle>)> {
+    last_response
+        .extract_if(|_, (instant, _)| instant.elapsed() > RESPONSE_TIMEOUT)
+        .map(|(addr, (_, handle))| {
+            let release = release_owner(owners, handle, addr);
+            (addr, release.then_some(handle))
+        })
+        .collect()
+}
+
 // A previous connection can still be flushing releases before Leave.
 fn is_release(event: Event) -> bool {
     matches!(
@@ -298,13 +311,9 @@ impl ListenTask {
                     EmulationRequest::Terminate => break,
                 },
                 _ = interval.tick() => {
-                    let timed_out: Vec<_> = last_response
-                        .extract_if(|_, (instant, _)| instant.elapsed() > RESPONSE_TIMEOUT)
-                        .collect();
-                    for (addr, (_, handle)) in timed_out {
+                    for (addr, release) in timed_out_connections(&mut last_response, &mut owners) {
                         entered.remove(&addr);
-                        // the peer may already have reconnected from another port
-                        if !last_response.values().any(|&(_, h)| h == handle) {
+                        if let Some(handle) = release {
                             log::warn!("releasing keys: {addr} not responding!");
                             self.emulation_proxy.remove(handle);
                         }
@@ -583,5 +592,20 @@ mod tests {
             key: 30,
             state: 0,
         })));
+    }
+
+    #[test]
+    fn timeout_releases_only_the_current_owner() {
+        for (owner, release) in [(FIRST, Some(7)), (SECOND, None)] {
+            let now = Instant::now();
+            let mut responses =
+                HashMap::from([(FIRST, (now - 2 * RESPONSE_TIMEOUT, 7)), (SECOND, (now, 7))]);
+            let mut owners = HashMap::from([(7, owner)]);
+            assert_eq!(
+                timed_out_connections(&mut responses, &mut owners),
+                [(FIRST, release)]
+            );
+            assert_eq!(owners.get(&7).copied(), release.is_none().then_some(SECOND));
+        }
     }
 }
