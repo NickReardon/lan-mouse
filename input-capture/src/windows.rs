@@ -24,6 +24,10 @@ impl Capture for WindowsInputCapture {
         true
     }
 
+    fn set_edge_resistance(&mut self, distance: f64) {
+        self.event_thread.set_edge_resistance(distance);
+    }
+
     async fn create(&mut self, edge: ScreenEdge) -> Result<(), CaptureError> {
         self.event_thread.create(edge);
         Ok(())

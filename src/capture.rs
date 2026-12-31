@@ -74,6 +74,8 @@ enum CaptureRequest {
     Reenable,
     /// set release bind
     SetReleaseBind(Vec<scancode::Linux>),
+    /// set the push needed to cross an edge
+    SetEdgeResistance(u32),
 }
 
 impl Capture {
@@ -81,6 +83,7 @@ impl Capture {
         backend: Option<input_capture::Backend>,
         conn: LanMouseConnection,
         release_bind: Vec<scancode::Linux>,
+        edge_resistance: u32,
         window_identifier: Arc<Mutex<Option<WindowIdentifier>>>,
         notify_startup: Option<CancellationToken>,
     ) -> Self {
@@ -96,6 +99,7 @@ impl Capture {
             event_tx,
             request_rx,
             release_bind: Rc::new(RefCell::new(release_bind)),
+            edge_resistance,
             state: Default::default(),
             entry_fraction: None,
             last_entry: None,
@@ -165,6 +169,12 @@ impl Capture {
     pub(crate) fn set_release_bind(&mut self, bind: Vec<scancode::Linux>) {
         let _ = self.request_tx.send(CaptureRequest::SetReleaseBind(bind));
     }
+
+    pub(crate) fn set_edge_resistance(&mut self, distance: u32) {
+        let _ = self
+            .request_tx
+            .send(CaptureRequest::SetEdgeResistance(distance));
+    }
 }
 
 /// debounce a statement `$st`, i.e. the statement is executed only if the
@@ -192,6 +202,8 @@ struct CaptureTask {
     conn: LanMouseConnection,
     event_tx: Sender<ICaptureEvent>,
     release_bind: Rc<RefCell<Vec<scancode::Linux>>>,
+    /// push in pixels needed to cross an edge
+    edge_resistance: u32,
     request_rx: Receiver<CaptureRequest>,
     state: State,
     entry_fraction: Option<u16>,
@@ -277,6 +289,7 @@ impl CaptureTask {
                         CaptureRequest::SetReleaseBind(bind) => {
                             self.release_bind.borrow_mut().clone_from(&bind);
                         }
+                        CaptureRequest::SetEdgeResistance(distance) => self.edge_resistance = distance,
                     },
                     _ = self.cancellation_token.cancelled() => return,
                 }
@@ -290,6 +303,7 @@ impl CaptureTask {
             r = InputCapture::new(self.backend, self.window_identifier.clone()) => r?,
             _ = self.cancellation_token.cancelled() => return Ok(()),
         };
+        capture.set_edge_resistance(self.edge_resistance);
 
         let _capture_guard = DropGuard::new(
             self.event_tx.clone(),
@@ -406,6 +420,10 @@ impl CaptureTask {
                     }
                     CaptureRequest::SetReleaseBind(bind) => {
                         self.release_bind.borrow_mut().clone_from(&bind);
+                    }
+                    CaptureRequest::SetEdgeResistance(distance) => {
+                        self.edge_resistance = distance;
+                        capture.set_edge_resistance(distance);
                     }
                 },
                 _ = self.cancellation_token.cancelled() => break,

@@ -66,6 +66,7 @@ struct ConfigToml {
     emulation_backend: Option<EmulationBackend>,
     port: Option<u16>,
     release_bind: Option<Vec<scancode::Linux>>,
+    edge_resistance: Option<u32>,
     cert_path: Option<PathBuf>,
     clients: Option<Vec<TomlClient>>,
     authorized_fingerprints: Option<HashMap<String, String>>,
@@ -405,6 +406,9 @@ pub enum ConfigError {
 const DEFAULT_RELEASE_KEYS: [scancode::Linux; 4] =
     [KeyLeftCtrl, KeyLeftShift, KeyLeftMeta, KeyLeftAlt];
 
+/// Stops a slow drift into the edge, but not a deliberate move.
+const DEFAULT_EDGE_RESISTANCE: u32 = 50;
+
 /// Name of the log file for the command we were started with, `None` for
 /// commands that do not keep running.
 #[cfg(windows)]
@@ -580,6 +584,14 @@ impl Config {
             .as_ref()
             .and_then(|c| c.release_bind.clone())
             .unwrap_or(Vec::from_iter(DEFAULT_RELEASE_KEYS.iter().cloned()))
+    }
+
+    /// push in pixels needed to cross an edge
+    pub fn edge_resistance(&self) -> u32 {
+        self.config_toml
+            .as_ref()
+            .and_then(|c| c.edge_resistance)
+            .unwrap_or(DEFAULT_EDGE_RESISTANCE)
     }
 
     /// set configured clients

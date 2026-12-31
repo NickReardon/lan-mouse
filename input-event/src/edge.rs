@@ -66,6 +66,67 @@ impl Rect {
     }
 }
 
+/// Time without a push after which [`Resistance`] starts over.
+const PUSH_WINDOW_MS: u32 = 250;
+
+/// Holds the cursor back at an edge until it was pushed far enough past it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Resistance {
+    /// push needed to cross in pixels, 0 crosses immediately
+    distance: f64,
+    push: Option<Push>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Push {
+    edge: (Edge, Attachment),
+    distance: f64,
+    time: u32,
+}
+
+impl Resistance {
+    pub const fn new(distance: f64) -> Self {
+        Self {
+            distance,
+            push: None,
+        }
+    }
+
+    /// Add a motion past `edge` that is held back at `from` instead of reaching
+    /// `curr`. `time` is in milliseconds and may wrap around. Returns whether
+    /// the push is now far enough to cross.
+    pub fn push(
+        &mut self,
+        edge: (Edge, Attachment),
+        from: Rect,
+        curr: (f64, f64),
+        time: u32,
+    ) -> bool {
+        let held = from.clamp(curr);
+        let motion = match edge.0 {
+            Edge::Left | Edge::Right => (curr.0 - held.0).abs(),
+            Edge::Top | Edge::Bottom => (curr.1 - held.1).abs(),
+        };
+        let pushed = self
+            .push
+            .filter(|p| p.edge == edge && time.wrapping_sub(p.time) <= PUSH_WINDOW_MS)
+            .map_or(0.0, |p| p.distance);
+        let distance = pushed + motion;
+        let crosses = distance >= self.distance;
+        self.push = (!crosses).then_some(Push {
+            edge,
+            distance,
+            time,
+        });
+        crosses
+    }
+
+    /// Start over, e.g. after the cursor was placed somewhere else.
+    pub fn reset(&mut self) {
+        self.push = None;
+    }
+}
+
 /// Identifies a monitor by a hash of the name the OS knows it by, so that it
 /// stays the same across restarts and can be copied freely.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -475,6 +536,61 @@ mod tests {
         let prev = held_back(&monitors, prev, curr);
         assert_eq!(prev, (40., 0.));
         assert_eq!(crossed(&monitors, &edges, prev, (41., -9.)), Some(0));
+    }
+
+    fn push_right(resistance: &mut Resistance, pixels: f64, time: u32) -> bool {
+        let main = side_by_side()[MAIN].rect;
+        let curr = (main.right - 1. + pixels, 100.);
+        resistance.push((Edge::Right, Attachment::Auto), main, curr, time)
+    }
+
+    #[test]
+    fn crossing_takes_the_configured_push() {
+        let mut resistance = Resistance::new(50.);
+        assert!(!push_right(&mut resistance, 30., 0));
+        assert!(!push_right(&mut resistance, 19., 10));
+        assert!(push_right(&mut resistance, 1., 20));
+        // the next crossing starts over
+        assert!(!push_right(&mut resistance, 49., 30));
+        resistance.reset();
+        assert!(!push_right(&mut resistance, 49., 40));
+        // a quick move crosses at once
+        assert!(push_right(&mut Resistance::new(50.), 50., 0));
+    }
+
+    #[test]
+    fn push_is_forgotten_after_a_pause() {
+        let mut resistance = Resistance::new(50.);
+        // the time wraps around in between
+        assert!(!push_right(&mut resistance, 30., u32::MAX - 100));
+        assert!(!push_right(&mut resistance, 10., 149));
+        assert!(!push_right(&mut resistance, 40., 400));
+        assert!(push_right(&mut resistance, 10., 650));
+    }
+
+    #[test]
+    fn push_does_not_carry_over_to_another_edge() {
+        let mut resistance = Resistance::new(50.);
+        let main = side_by_side()[MAIN].rect;
+        assert!(!push_right(&mut resistance, 40., 0));
+        let up = (Edge::Top, Attachment::Auto);
+        assert!(!resistance.push(up, main, (100., -40.), 10));
+    }
+
+    #[test]
+    fn sliding_along_the_edge_is_no_push() {
+        let mut resistance = Resistance::new(50.);
+        let main = side_by_side()[MAIN].rect;
+        let edge = (Edge::Right, Attachment::Auto);
+        for i in 0..40 {
+            let curr = (main.right, 100. + f64::from(i) * 20.);
+            assert!(!resistance.push(edge, main, curr, i as u32));
+        }
+    }
+
+    #[test]
+    fn no_resistance_crosses_at_once() {
+        assert!(push_right(&mut Resistance::new(0.), 1., 0));
     }
 
     #[test]

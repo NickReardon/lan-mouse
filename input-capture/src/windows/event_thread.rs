@@ -45,7 +45,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use input_event::{
     BTN_BACK, BTN_FORWARD, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, Event, KeyboardEvent, PointerEvent,
-    edge::{self, Monitor},
+    edge::{self, Monitor, Resistance},
     scancode::{self, Linux},
 };
 
@@ -82,6 +82,10 @@ impl EventThread {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.client_update(ClientUpdate::ReleaseAt(pos, fraction, tx));
         rx
+    }
+
+    pub(crate) fn set_edge_resistance(&self, distance: f64) {
+        self.client_update(ClientUpdate::SetEdgeResistance(distance));
     }
 
     pub(crate) fn create(&self, pos: ScreenEdge) {
@@ -129,6 +133,7 @@ enum ClientUpdate {
         u16,
         tokio::sync::oneshot::Sender<Result<(), super::CaptureError>>,
     ),
+    SetEdgeResistance(f64),
     Create(ScreenEdge),
     Destroy(ScreenEdge),
 }
@@ -149,6 +154,8 @@ thread_local! {
     static CLIENTS: RefCell<Vec<ScreenEdge>> = const { RefCell::new(Vec::new()) };
     /// currently active client
     static ACTIVE_CLIENT: Cell<Option<ScreenEdge>> = const { Cell::new(None) };
+    /// push needed to cross an edge
+    static RESISTANCE: Cell<Resistance> = const { Cell::new(Resistance::new(0.0)) };
     /// input event channel
     static EVENT_TX: RefCell<Option<Sender<(ScreenEdge, CaptureEvent)>>> = const { RefCell::new(None) };
     /// position of barrier entry
@@ -422,7 +429,12 @@ fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
                 .iter()
                 .map(|c| (c.pos.edge(), c.attachment))
                 .collect();
-            edge::crossed(displays, &edges, prev, curr).map(|i| clients[i])
+            let i = edge::crossed(displays, &edges, prev, curr)?;
+            let from = displays.iter().find(|d| d.rect.contains(prev))?.rect;
+            let mut resistance = RESISTANCE.get();
+            let crosses = resistance.push(edges[i], from, curr, mouse_low_level.time);
+            RESISTANCE.set(resistance);
+            crosses.then(|| clients[i])
         });
         if entered.is_none() {
             let (x, y) = edge::held_back(displays, prev, curr);
@@ -876,6 +888,9 @@ fn update_clients(request: ClientUpdate) {
     match request {
         ClientUpdate::ReleaseAt(pos, fraction, done) => {
             ACTIVE_CLIENT.take();
+            let mut resistance = RESISTANCE.get();
+            resistance.reset();
+            RESISTANCE.set(resistance);
             let (point, bounds) = DISPLAYS.with_borrow_mut(|(displays, generation)| {
                 update_display_regions(displays, generation);
                 let area = edge::area(displays, pos.pos.edge(), pos.attachment);
@@ -935,6 +950,10 @@ fn update_clients(request: ClientUpdate) {
                 )))
             };
             let _ = done.send(result);
+        }
+        ClientUpdate::SetEdgeResistance(distance) => {
+            log::info!("edge resistance: {distance} px");
+            RESISTANCE.set(Resistance::new(distance));
         }
         ClientUpdate::Create(pos) => {
             CLIENTS.with_borrow_mut(|clients| clients.push(pos));
