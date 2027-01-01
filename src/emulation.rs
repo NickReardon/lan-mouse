@@ -1,7 +1,9 @@
 use crate::config::local_commit;
 use crate::listen::{LanMouseListener, ListenEvent, ListenerCreationError};
 use futures::StreamExt;
-use input_emulation::{EmulationHandle, InputEmulation, InputEmulationError, WindowIdentifier};
+use input_emulation::{
+    EmulationError, EmulationHandle, InputEmulation, InputEmulationError, WindowIdentifier,
+};
 use input_event::{Event, KeyboardEvent, PointerEvent};
 use lan_mouse_proto::{Position, ProtoEvent};
 use local_channel::mpsc::{Receiver, Sender, channel};
@@ -51,6 +53,8 @@ pub(crate) enum EmulationEvent {
     },
     /// the port of the listener has changed
     PortChanged(Result<u16, ListenerCreationError>),
+    /// the system refused the input of this handle, e.g. because it is locked
+    Refused(EmulationHandle),
     /// emulation was disabled
     EmulationDisabled,
     /// emulation was enabled
@@ -281,6 +285,16 @@ impl ListenTask {
                     None => break
                 }}
                 event = self.emulation_proxy.event() => {
+                    if let EmulationEvent::Refused(handle) = event {
+                        // Input that was already on its way may be refused after this.
+                        if let Some(addr) = owners.remove(&handle) {
+                            log::info!("handing the cursor back to {addr}: the system refuses input");
+                            entered.remove(&addr);
+                            self.emulation_proxy.remove(handle);
+                            self.listener.reply(addr, ProtoEvent::Leave(0, None)).await;
+                        }
+                        continue;
+                    }
                     self.event_tx.send(event).expect("channel closed");
                 }
                 request = self.request_rx.recv() => match request.expect("channel closed") {
@@ -516,7 +530,12 @@ impl EmulationTask {
                         if self.handles.insert(handle) {
                             emulation.create(handle).await;
                         }
-                        emulation.consume(event, handle).await?;
+                        match emulation.consume(event, handle).await {
+                            Err(EmulationError::Refused) => {
+                                self.event_tx.send(EmulationEvent::Refused(handle)).expect("channel closed");
+                            }
+                            result => result?,
+                        }
                     },
                     ProxyRequest::Remove(handle) => {
                         if self.handles.remove(&handle) {

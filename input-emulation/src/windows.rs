@@ -6,6 +6,7 @@ use input_event::{
 
 use async_trait::async_trait;
 use std::ops::BitOrAssign;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::task::AbortHandle;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -23,11 +24,16 @@ use super::{Emulation, EmulationHandle};
 
 const DEFAULT_REPEAT_DELAY: Duration = Duration::from_millis(500);
 const DEFAULT_REPEAT_INTERVAL: Duration = Duration::from_millis(32);
+/// how often releases that Windows refused are sent again
+const RELEASE_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 
 pub(crate) struct WindowsEmulation {
     repeat_task: Option<AbortHandle>,
     /// sub-pixel remainder of relative motion not yet injected
     motion_remainder: (f64, f64),
+    /// Releases that Windows refused, oldest first. They are sent as soon as it
+    /// accepts input again, otherwise the key would stay held after unlocking.
+    refused_releases: Arc<Mutex<Vec<INPUT>>>,
 }
 
 impl WindowsEmulation {
@@ -35,6 +41,7 @@ impl WindowsEmulation {
         Ok(Self {
             repeat_task: None,
             motion_remainder: (0.0, 0.0),
+            refused_releases: Default::default(),
         })
     }
 }
@@ -55,20 +62,32 @@ impl Emulation for WindowsEmulation {
                     *rx -= ix;
                     *ry -= iy;
                     if ix != 0.0 || iy != 0.0 {
-                        rel_mouse(ix as i32, iy as i32);
+                        self.send(rel_mouse(ix as i32, iy as i32))?;
                     }
                 }
                 PointerEvent::Button {
                     time: _,
                     button,
                     state,
-                } => mouse_button(button, state),
+                } => {
+                    if let Some(input) = mouse_button(button, state) {
+                        self.send_transition(input, state == 0)?;
+                    }
+                }
                 PointerEvent::Axis {
                     time: _,
                     axis,
                     value,
-                } => scroll(axis, value as i32),
-                PointerEvent::AxisDiscrete120 { axis, value } => scroll(axis, value),
+                } => {
+                    if let Some(input) = scroll(axis, value as i32) {
+                        self.send(input)?;
+                    }
+                }
+                PointerEvent::AxisDiscrete120 { axis, value } => {
+                    if let Some(input) = scroll(axis, value) {
+                        self.send(input)?;
+                    }
+                }
             },
             Event::Keyboard(keyboard_event) => match keyboard_event {
                 KeyboardEvent::Key {
@@ -76,13 +95,15 @@ impl Emulation for WindowsEmulation {
                     key,
                     state,
                 } => {
-                    match state {
-                        // pressed
-                        0 => self.kill_repeat_task(),
-                        1 => self.spawn_repeat_task(key).await,
-                        _ => {}
+                    if state == 0 {
+                        self.kill_repeat_task();
                     }
-                    key_event(key, state)
+                    if let Some(input) = key_event(key, state) {
+                        self.send_transition(input, state == 0)?;
+                    }
+                    if state == 1 {
+                        self.spawn_repeat_task(key).await;
+                    }
                 }
                 KeyboardEvent::Modifiers { .. } => {}
             },
@@ -101,14 +122,44 @@ impl Emulation for WindowsEmulation {
 }
 
 impl WindowsEmulation {
+    fn send(&self, input: INPUT) -> Result<(), EmulationError> {
+        // keep the order: an old release must not end a newer press
+        if flush(&self.refused_releases) && send_input(input) {
+            Ok(())
+        } else {
+            Err(EmulationError::Refused)
+        }
+    }
+
+    /// Like [`Self::send`], but a refused release is sent again later.
+    fn send_transition(&self, input: INPUT, release: bool) -> Result<(), EmulationError> {
+        let result = self.send(input);
+        if result.is_err() && release {
+            let mut refused = self.refused_releases.lock().expect("lock");
+            refused.push(input);
+            // otherwise the retry task is already running
+            if refused.len() == 1 {
+                let refused = self.refused_releases.clone();
+                tokio::task::spawn_local(async move {
+                    while !flush(&refused) {
+                        tokio::time::sleep(RELEASE_RETRY_INTERVAL).await;
+                    }
+                });
+            }
+        }
+        result
+    }
+
     async fn spawn_repeat_task(&mut self, key: u32) {
         // there can only be one repeating key and it's
         // always the last to be pressed
         self.kill_repeat_task();
         let repeat_task = tokio::task::spawn_local(async move {
             tokio::time::sleep(DEFAULT_REPEAT_DELAY).await;
-            loop {
-                key_event(key, 1);
+            while let Some(input) = key_event(key, 1) {
+                if !send_input(input) {
+                    break;
+                }
                 tokio::time::sleep(DEFAULT_REPEAT_INTERVAL).await;
             }
         });
@@ -121,31 +172,36 @@ impl WindowsEmulation {
     }
 }
 
-fn send_input_safe(input: INPUT) {
-    unsafe {
-        loop {
-            /* retval = number of successfully submitted events */
-            if SendInput(&[input], std::mem::size_of::<INPUT>() as i32) > 0 {
-                break;
-            }
-        }
+/// Sends the refused releases, returns false if some are still refused.
+fn flush(refused: &Mutex<Vec<INPUT>>) -> bool {
+    let mut refused = refused.lock().expect("lock");
+    let sent = refused.iter().take_while(|&&i| send_input(i)).count();
+    refused.drain(..sent);
+    refused.is_empty()
+}
+
+/// Returns whether Windows accepted the input. It refuses it while a secure
+/// desktop is shown, such as the lock screen or an admin prompt.
+fn send_input(input: INPUT) -> bool {
+    /* retval = number of successfully submitted events */
+    unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) > 0 }
+}
+
+fn mouse_input(mi: MOUSEINPUT) -> INPUT {
+    INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 { mi },
     }
 }
 
-fn send_mouse_input(mi: MOUSEINPUT) {
-    send_input_safe(INPUT {
-        r#type: INPUT_MOUSE,
-        Anonymous: INPUT_0 { mi },
-    });
-}
-
-fn send_keyboard_input(ki: KEYBDINPUT) {
-    send_input_safe(INPUT {
+fn keyboard_input(ki: KEYBDINPUT) -> INPUT {
+    INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 { ki },
-    });
+    }
 }
-fn rel_mouse(dx: i32, dy: i32) {
+
+fn rel_mouse(dx: i32, dy: i32) -> INPUT {
     let mi = MOUSEINPUT {
         dx,
         dy,
@@ -154,10 +210,10 @@ fn rel_mouse(dx: i32, dy: i32) {
         time: 0,
         dwExtraInfo: 0,
     };
-    send_mouse_input(mi);
+    mouse_input(mi)
 }
 
-fn mouse_button(button: u32, state: u32) {
+fn mouse_button(button: u32, state: u32) -> Option<INPUT> {
     let dw_flags = match state {
         0 => match button {
             BTN_LEFT => MOUSEEVENTF_LEFTUP,
@@ -165,7 +221,7 @@ fn mouse_button(button: u32, state: u32) {
             BTN_MIDDLE => MOUSEEVENTF_MIDDLEUP,
             BTN_BACK => MOUSEEVENTF_XUP,
             BTN_FORWARD => MOUSEEVENTF_XUP,
-            _ => return,
+            _ => return None,
         },
         1 => match button {
             BTN_LEFT => MOUSEEVENTF_LEFTDOWN,
@@ -173,9 +229,9 @@ fn mouse_button(button: u32, state: u32) {
             BTN_MIDDLE => MOUSEEVENTF_MIDDLEDOWN,
             BTN_BACK => MOUSEEVENTF_XDOWN,
             BTN_FORWARD => MOUSEEVENTF_XDOWN,
-            _ => return,
+            _ => return None,
         },
-        _ => return,
+        _ => return None,
     };
     let mouse_data = match button {
         BTN_BACK => XBUTTON1 as u32,
@@ -190,15 +246,15 @@ fn mouse_button(button: u32, state: u32) {
         time: 0,
         dwExtraInfo: 0,
     };
-    send_mouse_input(mi);
+    Some(mouse_input(mi))
 }
 
-fn scroll(axis: u8, value: i32) {
+fn scroll(axis: u8, value: i32) -> Option<INPUT> {
     // WHEEL is positive up but HWHEEL positive right, like lan-mouse's horizontal axis
     let (event_type, value) = match axis {
         0 => (MOUSEEVENTF_WHEEL, value.saturating_neg()),
         1 => (MOUSEEVENTF_HWHEEL, value),
-        _ => return,
+        _ => return None,
     };
     let mi = MOUSEINPUT {
         dx: 0,
@@ -208,14 +264,11 @@ fn scroll(axis: u8, value: i32) {
         time: 0,
         dwExtraInfo: 0,
     };
-    send_mouse_input(mi);
+    Some(mouse_input(mi))
 }
 
-fn key_event(key: u32, state: u8) {
-    let scancode = match linux_keycode_to_windows_scancode(key) {
-        Some(code) => code,
-        None => return,
-    };
+fn key_event(key: u32, state: u8) -> Option<INPUT> {
+    let scancode = linux_keycode_to_windows_scancode(key)?;
     let extended = scancode > 0xff;
     let scancode = scancode & 0xff;
     let mut flags = KEYEVENTF_SCANCODE;
@@ -232,7 +285,7 @@ fn key_event(key: u32, state: u8) {
         time: 0,
         dwExtraInfo: 0,
     };
-    send_keyboard_input(ki);
+    Some(keyboard_input(ki))
 }
 
 fn linux_keycode_to_windows_scancode(linux_keycode: u32) -> Option<u16> {
