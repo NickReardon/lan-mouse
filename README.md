@@ -440,10 +440,11 @@ device, its certificate fingerprint is saved to the client's "certificate" row
 (see [Encryption](#encryption)). The forget button clears the pin. If the client
 is connected, the pin is replaced on its next connection.
 
-On Windows, the edge of the screen glows while the cursor is pushed against it
-to cross to another device, and where the cursor arrives. To turn the glow off,
-turn off "Animation effects" in the accessibility settings of Windows. The push
-needed to cross is set with `edge_resistance` (see [Configuration](#configuration)).
+On Windows, the edge of the screen glows softly while the cursor is near it and
+can cross to another device there. The glow grows with the push, and flashes
+where the cursor leaves and arrives. To turn it off, turn off "Animation effects"
+in the accessibility settings of Windows. The push needed to cross is set with
+`edge_resistance` (see [Configuration](#configuration)).
 
 On Windows and macOS, closing the window keeps Lan Mouse running in the
 notification area or menu bar. Use **Quit Lan Mouse** in the window menu or the

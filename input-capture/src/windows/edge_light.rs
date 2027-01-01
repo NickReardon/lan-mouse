@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use input_event::edge::{Edge, Rect};
+use input_event::edge::{Edge, PUSH_WINDOW_MS, Rect};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
@@ -31,25 +31,49 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::w;
 
 const FADE: Duration = Duration::from_millis(300);
+/// brightness that remains while the cursor is near the edge
+const FLOOR_LEVEL: f64 = 0.25;
+/// brightness just before a push crosses
+const PUSHED_LEVEL: f64 = 0.85;
+/// size of the glow at a full push, relative to that without one
+const PUSHED_SCALE: f64 = 2.0;
+/// the size changes in steps, so that it isn't drawn again for every frame
+const SCALE_STEPS: f64 = 64.0;
+/// one soft pulse while the cursor stays at the edge
+const BREATH: Duration = Duration::from_millis(1600);
+/// part of the floor that goes away in between
+const BREATH_DEPTH: f64 = 0.35;
+/// time constant for changes, just enough to hide single steps
+const EASING: Duration = Duration::from_millis(40);
+/// a push is over if the mouse stood still for this long
+const PUSH_TIMEOUT: Duration = Duration::from_millis(PUSH_WINDOW_MS as u64);
 const FRAME_MS: u32 = 15;
 const TIMER_ID: usize = 1;
 /// red, green, blue
 const COLOR: [f64; 3] = [120.0, 185.0, 255.0];
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Glow {
     /// monitor that the glow is confined to
     pub(super) monitor: Rect,
     pub(super) edge: Edge,
     /// center of the glow along the edge
     pub(super) at: (f64, f64),
-    /// brightness from 0 to 1
-    pub(super) level: f64,
+    /// part of the push needed to cross that is done, from 0 to 1
+    pub(super) push: f64,
+}
+
+/// What to show. The light reads it on every frame.
+#[derive(Default)]
+struct Request {
+    /// stays on until it is taken away, with the time of the last motion
+    hold: Option<(Glow, Instant)>,
+    /// fades out by itself
+    flash: Option<Glow>,
 }
 
 pub(super) struct EdgeLight {
-    /// only the latest glow matters
-    next: Arc<Mutex<Option<Glow>>>,
+    request: Arc<Mutex<Request>>,
     thread: Option<thread::JoinHandle<()>>,
     thread_id: u32,
 }
@@ -57,13 +81,13 @@ pub(super) struct EdgeLight {
 impl EdgeLight {
     /// `None` if the window can't be created. Crossing works without it.
     pub(super) fn start() -> Option<Self> {
-        let next = Arc::new(Mutex::new(None));
+        let request = Arc::new(Mutex::new(Request::default()));
         let (ready_tx, ready_rx) = mpsc::channel();
-        let requests = Arc::clone(&next);
+        let shared = Arc::clone(&request);
         let thread = thread::spawn(move || match unsafe { Overlay::new() } {
             Ok(overlay) => {
                 let _ = ready_tx.send(Ok(unsafe { GetCurrentThreadId() }));
-                overlay.run(&requests);
+                overlay.run(&shared);
             }
             Err(e) => {
                 let _ = ready_tx.send(Err(e));
@@ -71,7 +95,7 @@ impl EdgeLight {
         });
         match ready_rx.recv() {
             Ok(Ok(thread_id)) => Some(Self {
-                next,
+                request,
                 thread: Some(thread),
                 thread_id,
             }),
@@ -83,9 +107,26 @@ impl EdgeLight {
         }
     }
 
-    /// Show a glow, replacing the current one. Does not wait for it.
-    pub(super) fn show(&self, glow: Glow) {
-        self.next.lock().unwrap().replace(glow);
+    /// Light up once and fade out. Does not wait for it.
+    pub(super) fn flash(&self, glow: Glow) {
+        *self.request.lock().unwrap() = Request {
+            hold: None,
+            flash: Some(glow),
+        };
+        self.wake();
+    }
+
+    /// Keep a soft pulse on until this is called with `None`.
+    pub(super) fn hold(&self, glow: Option<Glow>) {
+        let hold = glow.map(|glow| (glow, Instant::now()));
+        let previous = std::mem::replace(&mut self.request.lock().unwrap().hold, hold);
+        // while it is on, the light picks up changes by itself
+        if previous.is_none() && glow.is_some() {
+            self.wake();
+        }
+    }
+
+    fn wake(&self) {
         let _ = unsafe { PostThreadMessageW(self.thread_id, WM_USER, WPARAM(0), LPARAM(0)) };
     }
 }
@@ -96,6 +137,60 @@ impl Drop for EdgeLight {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+    }
+}
+
+/// Brightness and size over time while the light is on.
+struct Light {
+    /// where it is
+    glow: Glow,
+    since: Instant,
+    updated: Instant,
+    /// eased from 0 to 1 while the cursor is near the edge
+    presence: f64,
+    /// eased push
+    push: f64,
+    /// start of the last flash
+    flash: Option<Instant>,
+}
+
+impl Light {
+    fn new(glow: Glow, now: Instant) -> Self {
+        Self {
+            glow,
+            since: now,
+            updated: now,
+            presence: 0.0,
+            push: 0.0,
+            flash: None,
+        }
+    }
+
+    /// Returns the brightness and the relative size at `now`.
+    fn update(&mut self, hold: Option<Glow>, flash: Option<Glow>, now: Instant) -> (f64, f64) {
+        if flash.is_some() {
+            self.flash = Some(now);
+        }
+        if let Some(glow) = hold.or(flash) {
+            if (glow.edge, glow.monitor) != (self.glow.edge, self.glow.monitor) {
+                // fade in again at the other edge
+                self.presence = 0.0;
+                self.push = 0.0;
+            }
+            self.glow = glow;
+        }
+        let step = (now - self.updated).as_secs_f64() / EASING.as_secs_f64();
+        let ease = 1.0 - (-step).exp();
+        self.updated = now;
+        let (presence, push) = hold.map_or((0.0, 0.0), |glow| (1.0, glow.push));
+        self.presence += (presence - self.presence) * ease;
+        self.push += (push - self.push) * ease;
+
+        let floor = FLOOR_LEVEL * breath(now - self.since);
+        let held = self.presence * (floor + (PUSHED_LEVEL - floor) * self.push);
+        let flash = self.flash.map_or(0.0, |start| fade(now - start));
+        let scale = 1.0 + (PUSHED_SCALE - 1.0) * self.push.max(flash);
+        (held.max(flash), scale)
     }
 }
 
@@ -149,42 +244,48 @@ impl Overlay {
         })
     }
 
-    fn run(mut self, requests: &Mutex<Option<Glow>>) {
-        let mut current: Option<(Glow, Instant)> = None;
+    fn run(mut self, request: &Mutex<Request>) {
+        let mut light: Option<Light> = None;
         let mut msg = MSG::default();
         // 0 is WM_QUIT, -1 an error
         while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
-            match msg.message {
-                WM_USER => {
-                    let Some(glow) = requests.lock().unwrap().take() else {
-                        continue;
-                    };
-                    if current.is_none() && !animations_enabled() {
-                        continue;
-                    }
-                    let start = current.is_none();
-                    current = Some((glow, Instant::now()));
-                    if let Err(e) = unsafe { self.draw(&glow, glow.level) } {
-                        log::debug!("edge light: {e}");
-                    } else if start {
-                        unsafe { self.show() };
-                    }
-                }
-                WM_TIMER => {
-                    let Some((glow, since)) = current else {
-                        continue;
-                    };
-                    let level = glow.level * fade(since.elapsed());
-                    if level > 0.0 {
-                        let _ = unsafe { self.draw(&glow, level) };
-                    } else {
-                        current = None;
-                        unsafe { self.hide() };
-                    }
-                }
-                _ => {
-                    unsafe { DispatchMessageW(&msg) };
-                }
+            if msg.message != WM_USER && msg.message != WM_TIMER {
+                unsafe { DispatchMessageW(&msg) };
+                continue;
+            }
+            let (hold, flash) = {
+                let mut request = request.lock().unwrap();
+                (request.hold, request.flash.take())
+            };
+            let now = Instant::now();
+            let hold = hold.map(|(glow, moved)| Glow {
+                push: if now.saturating_duration_since(moved) > PUSH_TIMEOUT {
+                    0.0
+                } else {
+                    glow.push
+                },
+                ..glow
+            });
+            let start = light.is_none();
+            if start {
+                let Some(glow) = flash.or(hold).filter(|_| animations_enabled()) else {
+                    continue;
+                };
+                light = Some(Light::new(glow, now));
+            }
+            let Some(current) = &mut light else { continue };
+            let (level, scale) = current.update(hold, flash, now);
+            // less than one step of brightness is left
+            if !start && hold.is_none() && level < 1.0 / 255.0 {
+                light = None;
+                unsafe { self.hide() };
+                continue;
+            }
+            if let Err(e) = unsafe { self.draw(&current.glow, level, scale) } {
+                log::debug!("edge light: {e}");
+            }
+            if start {
+                unsafe { self.show() };
             }
         }
     }
@@ -208,8 +309,8 @@ impl Overlay {
         let _ = ShowWindow(self.window, SW_HIDE);
     }
 
-    unsafe fn draw(&mut self, glow: &Glow, level: f64) -> windows::core::Result<()> {
-        let size = glow_size(glow.monitor, glow.edge);
+    unsafe fn draw(&mut self, glow: &Glow, level: f64, scale: f64) -> windows::core::Result<()> {
+        let size = glow_size(glow.monitor, glow.edge, scale);
         self.prepare_image(glow.edge, size)?;
         let Some(part) = place(glow, size) else {
             return Ok(());
@@ -258,9 +359,11 @@ impl Overlay {
         let bitmap = CreateDIBSection(Some(self.dc), &info, DIB_RGB_COLORS, &mut bits, None, 0)?;
         let pixels =
             std::slice::from_raw_parts_mut(bits.cast::<u32>(), width as usize * height as usize);
-        for (i, pixel) in pixels.iter_mut().enumerate() {
-            let (x, y) = (i as i32 % width, i as i32 / width);
-            *pixel = premultiplied(intensity(edge, size, x, y));
+        let (columns, rows) = intensity(edge, size);
+        for (row, y) in pixels.chunks_exact_mut(width as usize).zip(&rows) {
+            for (pixel, x) in row.iter_mut().zip(&columns) {
+                *pixel = premultiplied(x * y);
+            }
         }
         let previous = SelectObject(self.dc, bitmap.into());
         match self.image.replace(Image { bitmap, edge, size }) {
@@ -314,11 +417,18 @@ fn fade(elapsed: Duration) -> f64 {
     left.max(0.0).powi(2)
 }
 
+/// Soft pulse that starts at full brightness.
+fn breath(elapsed: Duration) -> f64 {
+    let phase = elapsed.as_secs_f64() / BREATH.as_secs_f64() * std::f64::consts::TAU;
+    1.0 - BREATH_DEPTH * (1.0 - phase.cos()) / 2.0
+}
+
 /// Relative to the monitor, so that it looks alike on every resolution.
-fn glow_size(monitor: Rect, edge: Edge) -> (i32, i32) {
+fn glow_size(monitor: Rect, edge: Edge, scale: f64) -> (i32, i32) {
+    let scale = (scale * SCALE_STEPS).round() / SCALE_STEPS;
     let short = (monitor.right - monitor.left).min(monitor.bottom - monitor.top);
-    let along = (short / 3.0).max(1.0) as i32;
-    let depth = (short / 36.0).max(1.0) as i32;
+    let along = (short / 3.0 * scale).max(1.0) as i32;
+    let depth = (short / 36.0 * scale).max(1.0) as i32;
     match edge {
         Edge::Left | Edge::Right => (depth, along),
         Edge::Top | Edge::Bottom => (along, depth),
@@ -363,18 +473,24 @@ fn place(glow: &Glow, (width, height): (i32, i32)) -> Option<Part> {
     })
 }
 
-/// Brightest at the edge next to the cursor, from 0 to 1.
-fn intensity(edge: Edge, (width, height): (i32, i32), x: i32, y: i32) -> f64 {
-    let relative = |v: i32, size: i32| (f64::from(v) + 0.5) / f64::from(size);
-    let (x, y) = (relative(x, width), relative(y, height));
-    let (depth, along) = match edge {
-        Edge::Left => (x, y),
-        Edge::Right => (1.0 - x, y),
-        Edge::Top => (y, x),
-        Edge::Bottom => (1.0 - y, x),
+/// Brightest at the edge next to the cursor. Returns a factor from 0 to 1 for
+/// each column and row, a pixel is the product of both.
+fn intensity(edge: Edge, (width, height): (i32, i32)) -> (Vec<f64>, Vec<f64>) {
+    let factors = |size: i32, f: &dyn Fn(f64) -> f64| {
+        (0..size)
+            .map(|v| f((f64::from(v) + 0.5) / f64::from(size)))
+            .collect()
     };
-    let along = along * 2.0 - 1.0;
-    (1.0 - depth).powi(2) * (1.0 - along * along).powi(2)
+    let near_start = |v: f64| (1.0 - v).powi(2);
+    let near_end = |v: f64| v.powi(2);
+    let near_center = |v: f64| (1.0 - (v * 2.0 - 1.0).powi(2)).powi(2);
+    let (x, y): (&dyn Fn(f64) -> f64, &dyn Fn(f64) -> f64) = match edge {
+        Edge::Left => (&near_start, &near_center),
+        Edge::Right => (&near_end, &near_center),
+        Edge::Top => (&near_center, &near_start),
+        Edge::Bottom => (&near_center, &near_end),
+    };
+    (factors(width, x), factors(height, y))
 }
 
 /// BGRA pixel as layered windows expect it
@@ -399,13 +515,13 @@ mod tests {
             monitor: MONITOR,
             edge,
             at,
-            level: 1.0,
+            push: 1.0,
         }
     }
 
     #[test]
     fn glow_is_centered_on_the_cursor() {
-        let size = glow_size(MONITOR, Edge::Right);
+        let size = glow_size(MONITOR, Edge::Right, 1.0);
         assert_eq!(size, (40, 480));
         let part = place(&glow(Edge::Right, (-1.0, 700.0)), size).unwrap();
         assert_eq!(part.position, POINT { x: -40, y: 460 });
@@ -415,7 +531,7 @@ mod tests {
 
     #[test]
     fn glow_stays_on_its_monitor() {
-        let size = glow_size(MONITOR, Edge::Top);
+        let size = glow_size(MONITOR, Edge::Top, 1.0);
         // next to the monitor on the right
         let part = place(&glow(Edge::Top, (-1.0, 0.0)), size).unwrap();
         assert_eq!(part.position.x + part.size.cx, 0);
@@ -429,8 +545,9 @@ mod tests {
     #[test]
     fn glow_is_brightest_at_the_edge() {
         for edge in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
-            let (width, height) = glow_size(MONITOR, edge);
-            let at = |x, y| intensity(edge, (width, height), x, y);
+            let (width, height) = glow_size(MONITOR, edge, 1.0);
+            let (columns, rows) = intensity(edge, (width, height));
+            let at = |x: i32, y: i32| columns[x as usize] * rows[y as usize];
             let (outer, inner) = match edge {
                 Edge::Left => (at(0, height / 2), at(width - 1, height / 2)),
                 Edge::Right => (at(width - 1, height / 2), at(0, height / 2)),
@@ -449,6 +566,61 @@ mod tests {
         assert_eq!(fade(FADE * 2), 0.0);
     }
 
+    /// Time in ms, brightness and size of each frame, for the push and flash at
+    /// that time. No push means that the cursor is not near the edge.
+    fn frames(count: u32, request: impl Fn(u32) -> (Option<f64>, bool)) -> Vec<(u32, f64, f64)> {
+        let start = Instant::now();
+        let at_edge = glow(Edge::Right, (-1.0, 700.0));
+        let mut light = Light::new(at_edge, start);
+        (0..count)
+            .map(|i| {
+                let ms = i * FRAME_MS;
+                let (push, flash) = request(ms);
+                let hold = push.map(|push| Glow { push, ..at_edge });
+                let now = start + Duration::from_millis(ms.into());
+                let (level, scale) = light.update(hold, flash.then_some(at_edge), now);
+                (ms, level, scale)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn uneven_pressure_never_goes_below_the_floor() {
+        // pushes and pauses in turn
+        let push = |ms| if ms / 100 % 2 == 0 { 0.7 } else { 0.0 };
+        let floor = FLOOR_LEVEL * (1.0 - BREATH_DEPTH);
+        for (ms, level, _) in frames(400, |ms| (Some(push(ms)), false)) {
+            assert!(ms < 200 || level > floor * 0.95, "{ms}: {level}");
+        }
+    }
+
+    #[test]
+    fn glow_grows_with_the_push() {
+        let all = frames(80, |ms| (Some(f64::from(ms) / 1200.0), false));
+        for pair in all.windows(2).skip(1) {
+            assert!(pair[1].2 > pair[0].2, "{pair:?}");
+        }
+        let (_, level, scale) = all[79];
+        assert!(level > 0.7 && scale > 1.9, "{level} {scale}");
+        assert_eq!(glow_size(MONITOR, Edge::Right, 2.0), (80, 960));
+    }
+
+    #[test]
+    fn goes_out_when_the_cursor_moves_away() {
+        let all = frames(80, |ms| (Some(0.9).filter(|_| ms < 600), false));
+        assert!(all[39].1 > 0.7);
+        assert!(all[79].1 < 1.0 / 255.0);
+    }
+
+    #[test]
+    fn flash_fades_into_the_floor() {
+        let all = frames(60, |ms| (Some(0.0).filter(|_| ms > 0), ms == 0));
+        assert_eq!((all[0].1, all[0].2), (1.0, PUSHED_SCALE));
+        for (ms, level, _) in all {
+            assert!(level > 0.15, "{ms}: {level}");
+        }
+    }
+
     /// `cargo test -p input-capture edge_light -- --ignored`
     #[test]
     #[ignore = "shows the light on the screen"]
@@ -456,15 +628,21 @@ mod tests {
         let light = EdgeLight::start().expect("edge light");
         let monitor = super::super::monitors()[0].geometry().rect;
         let at = (monitor.right - 1.0, (monitor.top + monitor.bottom) / 2.0);
-        for i in 1..=100 {
-            light.show(Glow {
-                monitor,
-                edge: Edge::Right,
-                at,
-                level: f64::from(i) / 100.0,
-            });
-            thread::sleep(Duration::from_millis(30));
+        let glow = |push| Glow {
+            monitor,
+            edge: Edge::Right,
+            at,
+            push,
+        };
+        light.hold(Some(glow(0.0)));
+        thread::sleep(Duration::from_secs(2));
+        for i in 0..100 {
+            light.hold(Some(glow(f64::from(i) / 100.0)));
+            thread::sleep(Duration::from_millis(20));
         }
-        thread::sleep(FADE * 2);
+        // the push times out
+        thread::sleep(Duration::from_secs(1));
+        light.flash(glow(1.0));
+        thread::sleep(FADE * 3);
     }
 }

@@ -159,6 +159,8 @@ thread_local! {
     static RESISTANCE: Cell<Resistance> = const { Cell::new(Resistance::new(0.0)) };
     /// glow where the cursor crosses, if available
     static LIGHT: RefCell<Option<EdgeLight>> = const { RefCell::new(None) };
+    /// edge that the cursor is near
+    static LINGER: Cell<Option<ScreenEdge>> = const { Cell::new(None) };
     /// input event channel
     static EVENT_TX: RefCell<Option<Sender<(ScreenEdge, CaptureEvent)>>> = const { RefCell::new(None) };
     /// position of barrier entry
@@ -182,10 +184,50 @@ thread_local! {
     static LAST_LEAK_LOG: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
-fn show_light(glow: Glow) {
+/// The light turns on this close to an edge, as a share of the monitor's
+/// shorter side, and stays on up to [`LEAVE_SHARE`] so that it doesn't flicker.
+const NEAR_SHARE: f64 = 1.0 / 72.0;
+const LEAVE_SHARE: f64 = 1.0 / 24.0;
+
+/// Light up once, where the cursor crosses.
+fn flash_light(glow: Glow) {
+    LINGER.set(None);
     LIGHT.with_borrow(|light| {
         if let Some(light) = light {
-            light.show(glow);
+            light.flash(glow);
+        }
+    });
+}
+
+/// Keep the light on while the cursor is near an edge that leads to a client.
+fn update_linger(
+    displays: &[Monitor],
+    clients: &[ScreenEdge],
+    edges: &[(edge::Edge, edge::Attachment)],
+    at: (f64, f64),
+    time: u32,
+) {
+    let previous = LINGER.get();
+    let linger = previous
+        .filter(|c| {
+            let edge = (c.pos.edge(), c.attachment);
+            clients.contains(c) && edge::near(displays, &[edge], at, LEAVE_SHARE).is_some()
+        })
+        .or_else(|| edge::near(displays, edges, at, NEAR_SHARE).map(|i| clients[i]));
+    if previous.is_none() && linger.is_none() {
+        return;
+    }
+    LINGER.set(linger);
+    let monitor = displays.iter().find(|d| d.rect.contains(at));
+    let glow = linger.zip(monitor).map(|(c, monitor)| Glow {
+        monitor: monitor.rect,
+        edge: c.pos.edge(),
+        at,
+        push: RESISTANCE.get().progress(time),
+    });
+    LIGHT.with_borrow(|light| {
+        if let Some(light) = light {
+            light.hold(glow);
         }
     });
 }
@@ -438,29 +480,31 @@ fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
     /* check if the edge of a client was crossed */
     let entered = DISPLAYS.with_borrow_mut(|(displays, generation)| {
         update_display_regions(displays, generation);
-        let entered = CLIENTS.with_borrow(|clients| {
+        CLIENTS.with_borrow(|clients| {
             let edges: Vec<_> = clients
                 .iter()
                 .map(|c| (c.pos.edge(), c.attachment))
                 .collect();
-            let i = edge::crossed(displays, &edges, prev, curr)?;
-            let from = displays.iter().find(|d| d.rect.contains(prev))?.rect;
-            let mut resistance = RESISTANCE.get();
-            let pushed = resistance.push(edges[i], from, curr, mouse_low_level.time);
-            RESISTANCE.set(resistance);
-            show_light(Glow {
-                monitor: from,
-                edge: clients[i].pos.edge(),
-                at: from.clamp(curr),
-                level: pushed,
-            });
-            (pushed >= 1.0).then(|| clients[i])
-        });
-        if entered.is_none() {
+            let from = displays.iter().find(|d| d.rect.contains(prev));
+            if let Some((i, from)) = edge::crossed(displays, &edges, prev, curr).zip(from) {
+                let mut resistance = RESISTANCE.get();
+                let pushed = resistance.push(edges[i], from.rect, curr, mouse_low_level.time);
+                RESISTANCE.set(resistance);
+                if pushed >= 1.0 {
+                    flash_light(Glow {
+                        monitor: from.rect,
+                        edge: clients[i].pos.edge(),
+                        at: from.rect.clamp(curr),
+                        push: 1.0,
+                    });
+                    return Some(clients[i]);
+                }
+            }
             let (x, y) = edge::held_back(displays, prev, curr);
             PREV_POS.replace(Some((x as i32, y as i32)));
-        }
-        entered
+            update_linger(displays, clients, &edges, (x, y), mouse_low_level.time);
+            None
+        })
     });
 
     let Some(pos) = entered else {
@@ -977,11 +1021,11 @@ fn update_clients(request: ClientUpdate) {
                     displays.iter().map(|d| d.rect).find(|r| r.contains(at))
                 });
                 if let Some(monitor) = monitor {
-                    show_light(Glow {
+                    flash_light(Glow {
                         monitor,
                         edge: pos.pos.edge(),
                         at,
-                        level: 1.0,
+                        push: 1.0,
                     });
                 }
             }
