@@ -117,6 +117,15 @@ impl Pressed {
         }
     }
 
+    /// Forgets a press that never took effect, so that it isn't released later.
+    fn forget(&mut self, event: &Event) {
+        match event {
+            Event::Keyboard(KeyboardEvent::Key { key, .. }) => self.keys.remove(key),
+            Event::Pointer(PointerEvent::Button { button, .. }) => self.buttons.remove(button),
+            _ => false,
+        };
+    }
+
     /// Release events for everything held.
     fn into_releases(self) -> impl Iterator<Item = Event> {
         let keys = self.keys.into_iter().map(|key| {
@@ -232,7 +241,13 @@ impl InputEmulation {
             .get_mut(&handle)
             .is_some_and(|pressed| pressed.record(&event));
         if forward {
-            self.emulation.consume(event, handle).await?;
+            let result = self.emulation.consume(event, handle).await;
+            if let (Err(EmulationError::Refused), Some(pressed)) =
+                (&result, self.pressed.get_mut(&handle))
+            {
+                pressed.forget(&event);
+            }
+            result?;
         }
         Ok(())
     }
@@ -266,7 +281,11 @@ impl InputEmulation {
     async fn release_pressed(&mut self, handle: EmulationHandle) -> Result<(), EmulationError> {
         if let Some(pressed) = self.pressed.get_mut(&handle) {
             for event in std::mem::take(pressed).into_releases() {
-                self.emulation.consume(event, handle).await?;
+                match self.emulation.consume(event, handle).await {
+                    // the backend sends refused releases later, so go on with the rest
+                    Ok(()) | Err(EmulationError::Refused) => {}
+                    Err(e) => return Err(e),
+                }
             }
         }
 
@@ -373,5 +392,51 @@ mod tests {
         emulation.consume(button(0), 0).await.unwrap();
         emulation.destroy(0).await;
         assert_eq!(buttons(&events), [button(1), button(0)]);
+    }
+
+    /// Accepts input only while `self.0` is false.
+    struct Locked(Arc<Mutex<bool>>, Recorder);
+
+    #[async_trait]
+    impl Emulation for Locked {
+        async fn consume(
+            &mut self,
+            event: Event,
+            handle: EmulationHandle,
+        ) -> Result<(), EmulationError> {
+            self.1.consume(event, handle).await?;
+            match *self.0.lock().unwrap() {
+                true => Err(EmulationError::Refused),
+                false => Ok(()),
+            }
+        }
+        async fn create(&mut self, _: EmulationHandle) {}
+        async fn destroy(&mut self, _: EmulationHandle) {}
+        async fn terminate(&mut self) {}
+    }
+
+    #[tokio::test]
+    async fn only_presses_that_took_effect_are_released_after_a_refusal() {
+        let (locked, recorder) = (Arc::new(Mutex::new(false)), Recorder::default());
+        let events = recorder.0.clone();
+        let mut emulation = InputEmulation {
+            emulation: Box::new(Locked(locked.clone(), recorder)),
+            handles: HashSet::new(),
+            pressed: HashMap::new(),
+        };
+        let other = |state| {
+            Event::Pointer(PointerEvent::Button {
+                time: 0,
+                button: input_event::BTN_BACK,
+                state,
+            })
+        };
+        emulation.create(0).await;
+        emulation.consume(button(1), 0).await.unwrap();
+        *locked.lock().unwrap() = true;
+        let refused = emulation.consume(other(1), 0).await;
+        assert!(matches!(refused, Err(EmulationError::Refused)));
+        emulation.destroy(0).await;
+        assert_eq!(buttons(&events), [button(1), other(1), button(0)]);
     }
 }
