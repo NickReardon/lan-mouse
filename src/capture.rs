@@ -375,7 +375,12 @@ impl CaptureTask {
                         self.release_capture(capture).await?;
                         let result = self.place_entry(capture, pos, fraction).await;
                         let _ = done.send(result.is_ok());
-                        result?;
+                        match result {
+                            // The system can refuse to place the cursor, e.g. on the
+                            // Windows lock screen. The capture itself still works.
+                            Err(CaptureError::Io(e)) => log::warn!("could not place the cursor: {e}"),
+                            result => result?,
+                        }
                     }
                     CaptureRequest::Create(h, p, t) => {
                         self.add_capture(h, p, t);
