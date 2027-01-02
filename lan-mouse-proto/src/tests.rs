@@ -20,8 +20,7 @@ fn keyboard(e: KeyboardEvent) -> ProtoEvent {
 }
 
 /// One instance of every event variant, paired with its exact encoding.
-/// These bytes are the wire format: if this test needs changing, peers
-/// running older versions can no longer understand the new encoding.
+/// Changes to these bytes need a compatibility check with older peers.
 fn golden() -> Vec<(ProtoEvent, Vec<u8>)> {
     vec![
         (
@@ -77,10 +76,13 @@ fn golden() -> Vec<(ProtoEvent, Vec<u8>)> {
         (ProtoEvent::Ping, vec![6]),
         (ProtoEvent::Pong(true), vec![7, 1]),
         (ProtoEvent::Pong(false), vec![7, 0]),
-        (ProtoEvent::Enter(Position::Right, None), vec![8, 1]),
         (
-            ProtoEvent::Enter(Position::Right, Some(0x1234)),
-            vec![8, 1, 1, 0x12, 0x34],
+            ProtoEvent::Enter(Position::Right, None, 0x0102_0304),
+            vec![8, 1, 0, 0, 0, 1, 2, 3, 4],
+        ),
+        (
+            ProtoEvent::Enter(Position::Right, Some(0x1234), 0x0102_0304),
+            vec![8, 1, 1, 0x12, 0x34, 1, 2, 3, 4],
         ),
         (ProtoEvent::Leave(0x0102_0304, None), vec![9, 1, 2, 3, 4]),
         (
@@ -160,9 +162,9 @@ fn round_trip_edge_values() {
             locked: u32::MAX,
             group: 0,
         }),
-        ProtoEvent::Enter(Position::Left, None),
-        ProtoEvent::Enter(Position::Top, None),
-        ProtoEvent::Enter(Position::Bottom, None),
+        ProtoEvent::Enter(Position::Left, None, 0),
+        ProtoEvent::Enter(Position::Top, None, 1),
+        ProtoEvent::Enter(Position::Bottom, None, u32::MAX),
         ProtoEvent::Leave(u32::MAX, None),
         ProtoEvent::Ack(0),
         ProtoEvent::Hello { commit: [0xff; 8] },
@@ -225,16 +227,11 @@ fn handoffs_round_trip_coordinates_on_every_edge() {
         Position::Bottom,
     ] {
         for fraction in [None, Some(0), Some(6553), Some(u16::MAX)] {
-            let (bytes, len) = ProtoEvent::Enter(pos, fraction).into();
-            assert_eq!(len, if fraction.is_some() { 5 } else { 2 });
+            let enter = ProtoEvent::Enter(pos, fraction, 42);
+            let (bytes, len) = enter.into();
+            assert_eq!(len, 9);
             assert_eq!(&bytes[..2], &[EventType::Enter as u8, pos as u8]);
-            match ProtoEvent::try_from(bytes).unwrap() {
-                ProtoEvent::Enter(decoded_pos, decoded_fraction) => {
-                    assert_eq!(decoded_pos as u8, pos as u8);
-                    assert_eq!(decoded_fraction, fraction);
-                }
-                other => panic!("unexpected {other}"),
-            }
+            assert_eq!(ProtoEvent::try_from(bytes).unwrap(), enter);
             let (bytes, len) = ProtoEvent::Leave(42, fraction).into();
             assert_eq!(len, if fraction.is_some() { 8 } else { 5 });
             match ProtoEvent::try_from(bytes).unwrap() {
@@ -249,19 +246,23 @@ fn handoffs_round_trip_coordinates_on_every_edge() {
 }
 
 #[test]
-fn legacy_handoffs_have_no_coordinate() {
-    let mut bytes = [0; MAX_EVENT_SIZE];
-    bytes[0] = EventType::Enter as u8;
-    bytes[1] = Position::Bottom as u8;
-    assert!(matches!(
-        ProtoEvent::try_from(bytes),
-        Ok(ProtoEvent::Enter(Position::Bottom, None))
-    ));
-    bytes.fill(0);
-    bytes[0] = EventType::Leave as u8;
-    bytes[4] = 17;
-    assert!(matches!(
-        ProtoEvent::try_from(bytes),
-        Ok(ProtoEvent::Leave(17, None))
-    ));
+fn enter_is_compatible_with_unnumbered_peers() {
+    for (old, fraction) in [(&[8, 3][..], None), (&[8, 3, 1, 0x12, 0x34], Some(0x1234))] {
+        assert_eq!(
+            decode(old).unwrap(),
+            ProtoEvent::Enter(Position::Bottom, fraction, 0)
+        );
+        let new = encode(ProtoEvent::Enter(Position::Bottom, fraction, u32::MAX));
+        assert!(new.starts_with(old));
+        // The previous decoder checks the presence byte even for a two-byte Enter.
+        assert_eq!(new[2], u8::from(fraction.is_some()));
+    }
+}
+
+#[test]
+fn legacy_leave_has_no_coordinate() {
+    assert_eq!(
+        decode(&[9, 0, 0, 0, 17]).unwrap(),
+        ProtoEvent::Leave(17, None)
+    );
 }

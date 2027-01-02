@@ -806,6 +806,7 @@ mod tests {
 
     use crate::{
         crypto,
+        emulation::{Emulation, EmulationEvent},
         listen::{LanMouseListener, ListenEvent},
     };
     use futures::StreamExt;
@@ -825,15 +826,16 @@ mod tests {
             if let ListenEvent::Msg { event, addr, .. } = event {
                 match event {
                     ProtoEvent::Ping => listener.reply(addr, ProtoEvent::Pong(true)).await,
-                    ProtoEvent::Enter(..) => listener.reply(addr, ProtoEvent::Ack(0)).await,
+                    ProtoEvent::Enter(_, _, serial) => {
+                        listener.reply(addr, ProtoEvent::Ack(serial)).await
+                    }
                     _ => {}
                 }
             }
         }
     }
 
-    /// Starts a device that accepts `cert` and returns the port it listens on.
-    async fn start_device(cert: &Certificate) -> u16 {
+    async fn test_listener(cert: &Certificate) -> (LanMouseListener, u16) {
         let fingerprint = crypto::certificate_fingerprint(cert);
         let authorized = HashMap::from([(fingerprint, "test".to_owned())]);
         let port = std::net::UdpSocket::bind((LOCALHOST, 0))
@@ -844,6 +846,12 @@ mod tests {
             LanMouseListener::new(port, certificate(), Arc::new(RwLock::new(authorized)))
                 .await
                 .unwrap();
+        (listener, port)
+    }
+
+    /// Starts a device that accepts `cert` and returns the port it listens on.
+    async fn start_device(cert: &Certificate) -> u16 {
+        let (listener, port) = test_listener(cert).await;
         spawn_local(run_device(listener));
         port
     }
@@ -862,9 +870,14 @@ mod tests {
             .expect("timed out");
     }
 
-    async fn enter(connection: &LanMouseConnection, handle: ClientHandle) {
+    async fn enter(
+        connection: &LanMouseConnection,
+        handle: ClientHandle,
+        fraction: Option<u16>,
+        serial: u32,
+    ) {
         while connection
-            .send(ProtoEvent::Enter(Position::Left, None), handle)
+            .send(ProtoEvent::Enter(Position::Left, fraction, serial), handle)
             .await
             .is_err()
         {
@@ -872,12 +885,120 @@ mod tests {
         }
     }
 
-    async fn acknowledged_client(connection: &mut LanMouseConnection) -> ClientHandle {
+    async fn acknowledged_client(connection: &mut LanMouseConnection) -> (ClientHandle, u32) {
         loop {
-            if let (handle, ProtoEvent::Ack(_)) = connection.recv().await {
-                return handle;
+            if let (handle, ProtoEvent::Ack(serial)) = connection.recv().await {
+                return (handle, serial);
             }
         }
+    }
+
+    async fn expect_entered(
+        emulation: &mut Emulation,
+        expected: u32,
+        coordinate: u16,
+    ) -> (SocketAddr, u64) {
+        let mut released = false;
+        loop {
+            match emulation.event().await {
+                EmulationEvent::ReleaseNotify => released = true,
+                EmulationEvent::Entered {
+                    addr,
+                    serial,
+                    placement,
+                    fraction,
+                    ..
+                } => {
+                    assert!(released);
+                    assert_eq!((serial, fraction), (expected, Some(coordinate)));
+                    return (addr, placement);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    async fn emulation_client() -> (Emulation, LanMouseConnection, ClientHandle) {
+        let cert = certificate();
+        let (listener, port) = test_listener(&cert).await;
+        let emulation = Emulation::new(
+            Some(input_emulation::Backend::Dummy),
+            listener,
+            ClientManager::default(),
+            Default::default(),
+            None,
+        );
+        let clients = ClientManager::default();
+        let handle = add_client(&clients, port);
+        let connection = LanMouseConnection::new(cert, clients, channel().0);
+        (emulation, connection, handle)
+    }
+
+    async fn first_crossing() -> (Emulation, LanMouseConnection, ClientHandle, SocketAddr) {
+        let (mut emulation, mut connection, handle) = emulation_client().await;
+        enter(&connection, handle, Some(1000), 1).await;
+        let (addr, placement) = expect_entered(&mut emulation, 1, 1000).await;
+        emulation.entry_ready(addr, 1, placement);
+        assert_eq!(acknowledged_client(&mut connection).await, (handle, 1));
+        (emulation, connection, handle, addr)
+    }
+
+    #[tokio::test]
+    async fn repeated_enter_after_return_during_placement_gets_another_leave() {
+        run(async {
+            let (mut emulation, mut connection, handle) = emulation_client().await;
+            enter(&connection, handle, Some(1000), 1).await;
+            let (addr, _) = expect_entered(&mut emulation, 1, 1000).await;
+            emulation.send_leave_event(addr, None);
+            let leave = (handle, ProtoEvent::Leave(1, None));
+            assert_eq!(connection.recv().await, leave);
+
+            enter(&connection, handle, Some(1000), 1).await;
+            assert_eq!(connection.recv().await, leave);
+            emulation.terminate().await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn new_crossing_places_again_after_lost_leave() {
+        run(async {
+            let (mut emulation, mut connection, handle, addr) = first_crossing().await;
+            enter(&connection, handle, Some(50000), 2).await;
+            let (peer, placement) = expect_entered(&mut emulation, 2, 50000).await;
+            assert_eq!(peer, addr);
+            emulation.entry_ready(addr, 2, placement);
+            assert_eq!(acknowledged_client(&mut connection).await, (handle, 2));
+            emulation.terminate().await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn leave_then_enter_waits_for_new_placement_before_ack() {
+        run(async {
+            let (mut emulation, mut connection, handle, addr) = first_crossing().await;
+            connection
+                .send(ProtoEvent::Leave(1, None), handle)
+                .await
+                .unwrap();
+            enter(&connection, handle, Some(2000), 2).await;
+            let (peer, placement) = expect_entered(&mut emulation, 2, 2000).await;
+            assert_eq!(peer, addr);
+            emulation.entry_ready(addr, 1, placement);
+            assert!(
+                timeout(
+                    Duration::from_millis(100),
+                    acknowledged_client(&mut connection)
+                )
+                .await
+                .is_err()
+            );
+            emulation.entry_ready(addr, 2, placement);
+            assert_eq!(acknowledged_client(&mut connection).await, (handle, 2));
+            emulation.terminate().await;
+        })
+        .await;
     }
 
     #[tokio::test]
@@ -916,8 +1037,8 @@ mod tests {
 
             // `left` again once `right` is connected as well
             for handle in [left, right, left] {
-                enter(&connection, handle).await;
-                assert_eq!(acknowledged_client(&mut connection).await, handle);
+                enter(&connection, handle, None, 1).await;
+                assert_eq!(acknowledged_client(&mut connection).await, (handle, 1));
             }
         })
         .await;
@@ -932,13 +1053,13 @@ mod tests {
             let clients = ClientManager::default();
             let removed = add_client(&clients, old_port);
             let connection = LanMouseConnection::new(cert, clients.clone(), channel().0);
-            enter(&connection, removed).await;
+            enter(&connection, removed, None, 1).await;
 
             clients.remove_client(removed);
             let new = add_client(&clients, new_port);
             // the removed client's connection is still being pinged
             tokio::time::sleep(Duration::from_millis(1200)).await;
-            enter(&connection, new).await;
+            enter(&connection, new, None, 1).await;
 
             let addr = clients.active_addr(new).unwrap();
             assert_eq!(addr.port(), new_port);

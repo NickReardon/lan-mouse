@@ -45,6 +45,8 @@ pub(crate) enum EmulationEvent {
         pos: lan_mouse_ipc::Position,
         /// Normalized entry coordinate, once per capture session.
         fraction: Option<u16>,
+        serial: u32,
+        placement: u64,
         /// certificate fingerprint of the connection
         fingerprint: String,
     },
@@ -83,7 +85,7 @@ pub(crate) enum EmulationEvent {
 
 enum EmulationRequest {
     Reenable,
-    EntryReady(SocketAddr),
+    EntryReady(SocketAddr, u32, u64),
     Release(SocketAddr, Option<u16>),
     ChangePort(u16),
     Terminate,
@@ -115,9 +117,9 @@ impl Emulation {
         }
     }
 
-    pub(crate) fn entry_ready(&self, addr: SocketAddr) {
+    pub(crate) fn entry_ready(&self, addr: SocketAddr, serial: u32, placement: u64) {
         self.request_tx
-            .send(EmulationRequest::EntryReady(addr))
+            .send(EmulationRequest::EntryReady(addr, serial, placement))
             .expect("channel closed");
     }
 
@@ -164,6 +166,75 @@ struct ListenTask {
 }
 
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(1);
+
+#[derive(Default)]
+struct Crossing {
+    serial: u32,
+    phase: Phase,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum Phase {
+    Placing(u64),
+    Ready,
+    #[default]
+    Left,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum EnterAction {
+    Start,
+    Ack,
+    Leave,
+    Ignore,
+}
+
+impl Crossing {
+    fn is_older(&self, serial: u32) -> bool {
+        // Compare within half the serial space. Zero is unnumbered, even at wrap.
+        self.serial != 0 && serial != 0 && (serial.wrapping_sub(self.serial) as i32) < 0
+    }
+
+    fn enter(&mut self, serial: u32, placement: Option<u64>) -> EnterAction {
+        if self.is_older(serial) {
+            return EnterAction::Ignore;
+        }
+        if serial == self.serial {
+            match self.phase {
+                Phase::Placing(_) => return EnterAction::Ignore,
+                Phase::Ready => return EnterAction::Ack,
+                // The sender may still be waiting for Ack if our Leave was lost.
+                Phase::Left if serial != 0 => return EnterAction::Leave,
+                Phase::Left => {} // Legacy senders reuse zero after Leave.
+            }
+        }
+        self.serial = serial;
+        self.phase = placement.map_or(Phase::Ready, Phase::Placing);
+        EnterAction::Start
+    }
+
+    fn entry_ready(&mut self, serial: u32, placement: u64) -> bool {
+        if self.serial != serial || self.phase != Phase::Placing(placement) {
+            return false;
+        }
+        self.phase = Phase::Ready;
+        true
+    }
+
+    fn leave(&mut self, serial: u32) -> bool {
+        if self.is_older(serial) {
+            return false;
+        }
+        self.serial = serial;
+        self.return_cursor();
+        true
+    }
+
+    fn return_cursor(&mut self) -> u32 {
+        self.phase = Phase::Left;
+        self.serial
+    }
+}
 
 fn release_owner(
     owners: &mut HashMap<EmulationHandle, SocketAddr>,
@@ -212,8 +283,10 @@ impl ListenTask {
         // Pings keep a connection alive but never transfer its device.
         let mut owners = HashMap::new();
         let mut rejected_connections = HashMap::new();
-        // false while cursor placement is pending, true once ready.
-        let mut entered = HashMap::new();
+        let mut entered = HashMap::<SocketAddr, Crossing>::new();
+        // A placement can outlive a connection. A restarted peer can reuse both
+        // its address and its serial while the old completion is still queued.
+        let mut next_placement = 0u64;
         loop {
             select! {
                 e = self.listener.next() => {match e {
@@ -221,25 +294,42 @@ impl ListenTask {
                         log::trace!("{event} <-<-<-<-<- {addr}");
                         last_response.insert(addr, (Instant::now(), handle));
                         match event {
-                            ProtoEvent::Enter(pos, fraction) => {
+                            ProtoEvent::Enter(pos, fraction, serial) => {
                                 if let Some(fingerprint) = self.listener.get_certificate_fingerprint(addr).await {
-                                    if let Some(ready) = entered.get(&addr) {
-                                        if *ready { self.listener.reply(addr, ProtoEvent::Ack(0)).await; }
-                                        continue;
+                                    let replacing = entered.contains_key(&addr);
+                                    let placement = next_placement;
+                                    let crossing = entered.entry(addr).or_default();
+                                    match crossing.enter(serial, fraction.map(|_| placement)) {
+                                        EnterAction::Ignore => continue,
+                                        EnterAction::Ack => {
+                                            self.listener.reply(addr, ProtoEvent::Ack(serial)).await;
+                                            continue;
+                                        }
+                                        EnterAction::Leave => {
+                                            self.listener.reply(addr, ProtoEvent::Leave(serial, None)).await;
+                                            continue;
+                                        }
+                                        EnterAction::Start => next_placement = next_placement.wrapping_add(1),
                                     }
-                                    entered.insert(addr, fraction.is_none());
+                                    // A lost Leave can strand held keys on this address's device.
+                                    if replacing && release_owner(&mut owners, handle, addr) {
+                                        self.emulation_proxy.remove(handle);
+                                    }
                                     log::info!("releasing capture: {addr} entered this device");
                                     self.event_tx.send(EmulationEvent::ReleaseNotify).expect("channel closed");
-                                    if fraction.is_none() { self.listener.reply(addr, ProtoEvent::Ack(0)).await; }
-                                    self.event_tx.send(EmulationEvent::Entered{addr, pos: to_ipc_pos(pos), fraction, fingerprint}).expect("channel closed");
+                                    if fraction.is_none() { self.listener.reply(addr, ProtoEvent::Ack(serial)).await; }
+                                    self.event_tx.send(EmulationEvent::Entered {
+                                        addr, pos: to_ipc_pos(pos), fraction, serial, placement, fingerprint,
+                                    }).expect("channel closed");
                                 }
                             }
-                            ProtoEvent::Leave(..) => {
-                                entered.remove(&addr);
+                            ProtoEvent::Leave(serial, _) => {
+                                if !entered.entry(addr).or_default().leave(serial) {
+                                    continue;
+                                }
                                 if release_owner(&mut owners, handle, addr) {
                                     self.emulation_proxy.remove(handle);
                                 }
-                                self.listener.reply(addr, ProtoEvent::Ack(0)).await;
                             }
                             ProtoEvent::Input(event) => {
                                 if owners.get(&handle) != Some(&addr) {
@@ -278,6 +368,13 @@ impl ListenTask {
                         }
                     }
                     Some(ListenEvent::Accept { addr, handle, fingerprint }) => {
+                        // A restarted peer may reuse the address and restart its serials.
+                        entered.remove(&addr);
+                        if let Some((_, previous)) = last_response.remove(&addr) {
+                            if release_owner(&mut owners, previous, addr) {
+                                self.emulation_proxy.remove(previous);
+                            }
+                        }
                         if let Some(&owner) = owners.get(&handle) {
                             let expired = last_response.get(&owner)
                                 .is_none_or(|(last, _)| last.elapsed() > RESPONSE_TIMEOUT);
@@ -312,9 +409,9 @@ impl ListenTask {
                         // Input that was already on its way may be refused after this.
                         if let Some(addr) = owners.remove(&handle) {
                             log::info!("handing the cursor back to {addr}: the system refuses input");
-                            entered.remove(&addr);
+                            let serial = entered.get_mut(&addr).map_or(0, Crossing::return_cursor);
                             self.emulation_proxy.remove(handle);
-                            self.listener.reply(addr, ProtoEvent::Leave(0, None)).await;
+                            self.listener.reply(addr, ProtoEvent::Leave(serial, None)).await;
                         }
                         continue;
                     }
@@ -323,22 +420,21 @@ impl ListenTask {
                 request = self.request_rx.recv() => match request.expect("channel closed") {
                     // reenable emulation
                     EmulationRequest::Reenable => self.emulation_proxy.reenable(),
-                    EmulationRequest::EntryReady(addr) => {
-                        if let Some(ready) = entered.get_mut(&addr) {
-                            *ready = true;
-                            self.listener.reply(addr, ProtoEvent::Ack(0)).await;
+                    EmulationRequest::EntryReady(addr, serial, placement) => {
+                        if entered.get_mut(&addr).is_some_and(|c| c.entry_ready(serial, placement)) {
+                            self.listener.reply(addr, ProtoEvent::Ack(serial)).await;
                         }
                     },
                     // notify the other end that we hit a barrier (should release capture)
                     EmulationRequest::Release(addr, fraction) => {
-                        entered.remove(&addr);
+                        let serial = entered.get_mut(&addr).map_or(0, Crossing::return_cursor);
                         // a peer that timed out was already released
                         if let Some(&(_, handle)) = last_response.get(&addr) {
                             if release_owner(&mut owners, handle, addr) {
                                 self.emulation_proxy.remove(handle);
                             }
                         }
-                        self.listener.reply(addr, ProtoEvent::Leave(0, fraction)).await;
+                        self.listener.reply(addr, ProtoEvent::Leave(serial, fraction)).await;
                     },
                     EmulationRequest::ChangePort(port) => {
                         self.listener.request_port_change(port);
@@ -622,6 +718,84 @@ mod tests {
 
     const FIRST: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1001);
     const SECOND: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1002);
+
+    #[test]
+    fn newer_enter_replaces_a_crossing_even_without_leave() {
+        let mut crossing = Crossing::default();
+        assert_eq!(crossing.enter(1, Some(10)), EnterAction::Start);
+        assert!(crossing.entry_ready(1, 10));
+        assert_eq!(crossing.enter(2, Some(20)), EnterAction::Start);
+        assert_eq!(crossing.enter(1, Some(10)), EnterAction::Ignore);
+        assert!(!crossing.leave(1));
+        assert!(crossing.entry_ready(2, 20));
+        assert_eq!(crossing.enter(2, Some(20)), EnterAction::Ack);
+        assert!(crossing.leave(2));
+        assert_eq!(crossing.enter(2, Some(20)), EnterAction::Leave);
+    }
+
+    #[test]
+    fn duplicate_enter_waits_for_its_own_placement() {
+        let mut crossing = Crossing::default();
+        assert_eq!(crossing.enter(1, Some(10)), EnterAction::Start);
+        assert_eq!(crossing.enter(2, Some(20)), EnterAction::Start);
+        assert!(!crossing.entry_ready(1, 10));
+        assert!(!crossing.entry_ready(1, 20));
+        assert_eq!(crossing.enter(2, Some(30)), EnterAction::Ignore);
+        assert!(crossing.entry_ready(2, 20));
+        assert_eq!(crossing.enter(2, Some(20)), EnterAction::Ack);
+        assert_eq!(crossing.enter(3, None), EnterAction::Start);
+        assert_eq!(crossing.enter(3, None), EnterAction::Ack);
+    }
+
+    #[test]
+    fn ended_crossing_replies_with_leave_only_for_the_latest_serial() {
+        let mut crossing = Crossing::default();
+        assert!(crossing.leave(4));
+        assert_eq!(crossing.enter(4, None), EnterAction::Leave);
+        assert_eq!(crossing.enter(5, Some(0)), EnterAction::Start);
+        assert!(crossing.leave(6));
+        assert!(!crossing.entry_ready(5, 0));
+        assert_eq!(crossing.enter(5, None), EnterAction::Ignore);
+        assert_eq!(crossing.enter(6, None), EnterAction::Leave);
+        assert_eq!(crossing.enter(7, Some(0)), EnterAction::Start);
+        assert_eq!(crossing.return_cursor(), 7);
+        assert_eq!(crossing.enter(7, Some(0)), EnterAction::Leave);
+        assert!(!crossing.entry_ready(7, 0));
+        assert_eq!(crossing.enter(7, Some(0)), EnterAction::Leave);
+    }
+
+    #[test]
+    fn unnumbered_enter_starts_again_only_after_leave() {
+        let mut crossing = Crossing::default();
+        assert_eq!(crossing.enter(0, Some(10)), EnterAction::Start);
+        assert_eq!(crossing.enter(0, Some(10)), EnterAction::Ignore);
+        assert!(crossing.entry_ready(0, 10));
+        assert_eq!(crossing.enter(0, Some(20)), EnterAction::Ack);
+        assert!(crossing.leave(0));
+        assert_eq!(crossing.enter(0, Some(20)), EnterAction::Start);
+        assert!(!crossing.entry_ready(0, 10));
+        assert!(crossing.entry_ready(0, 20));
+        assert_eq!(crossing.return_cursor(), 0);
+        assert_eq!(crossing.enter(0, None), EnterAction::Start);
+    }
+
+    #[test]
+    fn old_placement_cannot_complete_a_reused_serial_after_reconnect() {
+        let mut crossing = Crossing::default();
+        assert_eq!(crossing.enter(1, Some(20)), EnterAction::Start);
+        assert!(!crossing.entry_ready(1, 10));
+        assert!(crossing.entry_ready(1, 20));
+    }
+
+    #[test]
+    fn serial_order_wraps_past_zero() {
+        let mut crossing = Crossing::default();
+        assert_eq!(crossing.enter(u32::MAX, None), EnterAction::Start);
+        assert_eq!(crossing.enter(1, None), EnterAction::Start);
+        assert!(!crossing.leave(u32::MAX));
+        assert_eq!(crossing.enter(u32::MAX, None), EnterAction::Ignore);
+        assert_eq!(crossing.enter(1, None), EnterAction::Ack);
+    }
 
     #[test]
     fn stale_barrier_or_leave_cannot_release_the_input_owner() {
