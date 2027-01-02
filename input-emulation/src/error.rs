@@ -24,6 +24,10 @@ use wayland_client::{
 pub enum EmulationError {
     #[error("event stream closed")]
     EndOfStream,
+    /// The system doesn't accept input right now, e.g. on the Windows lock screen.
+    /// Only this event is lost, the backend keeps working.
+    #[error("the system refused the input")]
+    Refused,
     #[cfg(libei)]
     #[error("libei error: `{0}`")]
     Libei(#[from] reis::Error),
