@@ -107,7 +107,7 @@ impl EdgeLight {
         }
     }
 
-    /// Light up once and fade out. Does not wait for it.
+    /// Light up the whole edge once and fade out. Does not wait for it.
     pub(super) fn flash(&self, glow: Glow) {
         *self.request.lock().unwrap() = Request {
             hold: None,
@@ -140,6 +140,24 @@ impl Drop for EdgeLight {
     }
 }
 
+/// What the light looks like at one moment.
+#[derive(Clone, Copy, Debug)]
+struct Frame {
+    /// brightness of the spot next to the cursor
+    spot: f64,
+    /// brightness of the whole edge of the monitor
+    flash: f64,
+    /// size relative to that without a push
+    scale: f64,
+}
+
+impl Frame {
+    /// Whether less than one step of brightness is left.
+    fn is_dark(&self) -> bool {
+        self.spot.max(self.flash) < 1.0 / 255.0
+    }
+}
+
 /// Brightness and size over time while the light is on.
 struct Light {
     /// where it is
@@ -166,8 +184,7 @@ impl Light {
         }
     }
 
-    /// Returns the brightness and the relative size at `now`.
-    fn update(&mut self, hold: Option<Glow>, flash: Option<Glow>, now: Instant) -> (f64, f64) {
+    fn update(&mut self, hold: Option<Glow>, flash: Option<Glow>, now: Instant) -> Frame {
         if flash.is_some() {
             self.flash = Some(now);
         }
@@ -187,10 +204,10 @@ impl Light {
         self.push += (push - self.push) * ease;
 
         let floor = FLOOR_LEVEL * breath(now - self.since);
-        let held = self.presence * (floor + (PUSHED_LEVEL - floor) * self.push);
+        let spot = self.presence * (floor + (PUSHED_LEVEL - floor) * self.push);
         let flash = self.flash.map_or(0.0, |start| fade(now - start));
         let scale = 1.0 + (PUSHED_SCALE - 1.0) * self.push.max(flash);
-        (held.max(flash), scale)
+        Frame { spot, flash, scale }
     }
 }
 
@@ -205,8 +222,11 @@ struct Overlay {
 
 struct Image {
     bitmap: HBITMAP,
-    edge: Edge,
+    /// owned by the bitmap
+    pixels: *mut u32,
     size: (i32, i32),
+    /// edge of the spot at full brightness, if that is what it shows
+    spot: Option<Edge>,
 }
 
 impl Overlay {
@@ -274,14 +294,13 @@ impl Overlay {
                 light = Some(Light::new(glow, now));
             }
             let Some(current) = &mut light else { continue };
-            let (level, scale) = current.update(hold, flash, now);
-            // less than one step of brightness is left
-            if !start && hold.is_none() && level < 1.0 / 255.0 {
+            let frame = current.update(hold, flash, now);
+            if !start && hold.is_none() && frame.is_dark() {
                 light = None;
                 unsafe { self.hide() };
                 continue;
             }
-            if let Err(e) = unsafe { self.draw(&current.glow, level, scale) } {
+            if let Err(e) = unsafe { self.draw(&current.glow, &frame) } {
                 log::debug!("edge light: {e}");
             }
             if start {
@@ -309,12 +328,29 @@ impl Overlay {
         let _ = ShowWindow(self.window, SW_HIDE);
     }
 
-    unsafe fn draw(&mut self, glow: &Glow, level: f64, scale: f64) -> windows::core::Result<()> {
-        let size = glow_size(glow.monitor, glow.edge, scale);
-        self.prepare_image(glow.edge, size)?;
-        let Some(part) = place(glow, size) else {
-            return Ok(());
-        };
+    unsafe fn draw(&mut self, glow: &Glow, frame: &Frame) -> windows::core::Result<()> {
+        let size = glow_size(glow.monitor, glow.edge, frame.scale);
+        if frame.flash >= 1.0 / 255.0 {
+            // the size stays the same while it fades, to reuse the bitmap
+            let strip = strip_size(glow.monitor, glow.edge);
+            self.paint(strip, &strip_intensity(glow, frame, strip, size))?;
+            let position = place_strip(glow, strip);
+            return self.update_window(position, 1.0);
+        }
+        let image = self.image.as_ref();
+        if !image.is_some_and(|i| i.spot == Some(glow.edge) && i.size == size) {
+            self.paint(size, &spot_intensity(glow.edge, size))?;
+            if let Some(image) = &mut self.image {
+                image.spot = Some(glow.edge);
+            }
+        }
+        match place(glow, size) {
+            Some(part) => self.update_window(part, frame.spot),
+            None => Ok(()),
+        }
+    }
+
+    unsafe fn update_window(&self, part: Part, level: f64) -> windows::core::Result<()> {
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
             BlendFlags: 0,
@@ -334,20 +370,38 @@ impl Overlay {
         )
     }
 
-    /// Render the glow at full brightness, unless that is what `dc` holds.
-    unsafe fn prepare_image(&mut self, edge: Edge, size: (i32, i32)) -> windows::core::Result<()> {
-        if let Some(image) = &self.image {
-            if image.edge == edge && image.size == size {
-                return Ok(());
+    /// Draw the product of the factors for each column and row.
+    unsafe fn paint(
+        &mut self,
+        size: (i32, i32),
+        (columns, rows): &(Vec<f64>, Vec<f64>),
+    ) -> windows::core::Result<()> {
+        if self.image.as_ref().is_none_or(|i| i.size != size) {
+            self.resize(size)?;
+        }
+        let Some(image) = &mut self.image else {
+            return Ok(());
+        };
+        image.spot = None;
+        let (width, height) = (size.0 as usize, size.1 as usize);
+        let pixels = std::slice::from_raw_parts_mut(image.pixels, width * height);
+        // this covers a whole edge of the monitor on every frame of a flash
+        let shades: [u32; 256] = std::array::from_fn(|i| premultiplied(i as f64 / 255.0));
+        for (row, y) in pixels.chunks_exact_mut(width).zip(rows) {
+            for (pixel, x) in row.iter_mut().zip(columns) {
+                *pixel = shades[(x * y * 255.0 + 0.5) as usize & 255];
             }
         }
-        let (width, height) = size;
+        Ok(())
+    }
+
+    unsafe fn resize(&mut self, size: (i32, i32)) -> windows::core::Result<()> {
         let info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: width,
+                biWidth: size.0,
                 // negative for top-down rows
-                biHeight: -height,
+                biHeight: -size.1,
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB.0,
@@ -357,16 +411,14 @@ impl Overlay {
         };
         let mut bits = null_mut();
         let bitmap = CreateDIBSection(Some(self.dc), &info, DIB_RGB_COLORS, &mut bits, None, 0)?;
-        let pixels =
-            std::slice::from_raw_parts_mut(bits.cast::<u32>(), width as usize * height as usize);
-        let (columns, rows) = intensity(edge, size);
-        for (row, y) in pixels.chunks_exact_mut(width as usize).zip(&rows) {
-            for (pixel, x) in row.iter_mut().zip(&columns) {
-                *pixel = premultiplied(x * y);
-            }
-        }
         let previous = SelectObject(self.dc, bitmap.into());
-        match self.image.replace(Image { bitmap, edge, size }) {
+        let image = Image {
+            bitmap,
+            pixels: bits.cast(),
+            size,
+            spot: None,
+        };
+        match self.image.replace(image) {
             Some(old) => {
                 let _ = DeleteObject(old.bitmap.into());
             }
@@ -435,6 +487,15 @@ fn glow_size(monitor: Rect, edge: Edge, scale: f64) -> (i32, i32) {
     }
 }
 
+/// The whole edge of the monitor, as deep as the glow gets.
+fn strip_size(monitor: Rect, edge: Edge) -> (i32, i32) {
+    let (width, height) = glow_size(monitor, edge, PUSHED_SCALE);
+    match edge {
+        Edge::Left | Edge::Right => (width, (monitor.bottom - monitor.top) as i32),
+        Edge::Top | Edge::Bottom => ((monitor.right - monitor.left) as i32, height),
+    }
+}
+
 #[derive(Debug, PartialEq)]
 struct Part {
     position: POINT,
@@ -443,7 +504,7 @@ struct Part {
     source: POINT,
 }
 
-/// Where the image goes on the screen, cut off at the bounds of the monitor.
+/// Where the spot goes on the screen, cut off at the bounds of the monitor.
 fn place(glow: &Glow, (width, height): (i32, i32)) -> Option<Part> {
     let (at_x, at_y) = (glow.at.0 as i32, glow.at.1 as i32);
     let (left, top) = (glow.monitor.left as i32, glow.monitor.top as i32);
@@ -473,24 +534,97 @@ fn place(glow: &Glow, (width, height): (i32, i32)) -> Option<Part> {
     })
 }
 
-/// Brightest at the edge next to the cursor. Returns a factor from 0 to 1 for
-/// each column and row, a pixel is the product of both.
-fn intensity(edge: Edge, (width, height): (i32, i32)) -> (Vec<f64>, Vec<f64>) {
-    let factors = |size: i32, f: &dyn Fn(f64) -> f64| {
-        (0..size)
-            .map(|v| f((f64::from(v) + 0.5) / f64::from(size)))
-            .collect()
+fn place_strip(glow: &Glow, (width, height): (i32, i32)) -> Part {
+    let x = match glow.edge {
+        Edge::Right => glow.monitor.right as i32 - width,
+        _ => glow.monitor.left as i32,
     };
-    let near_start = |v: f64| (1.0 - v).powi(2);
-    let near_end = |v: f64| v.powi(2);
-    let near_center = |v: f64| (1.0 - (v * 2.0 - 1.0).powi(2)).powi(2);
-    let (x, y): (&dyn Fn(f64) -> f64, &dyn Fn(f64) -> f64) = match edge {
-        Edge::Left => (&near_start, &near_center),
-        Edge::Right => (&near_end, &near_center),
-        Edge::Top => (&near_center, &near_start),
-        Edge::Bottom => (&near_center, &near_end),
+    let y = match glow.edge {
+        Edge::Bottom => glow.monitor.bottom as i32 - height,
+        _ => glow.monitor.top as i32,
     };
-    (factors(width, x), factors(height, y))
+    Part {
+        position: POINT { x, y },
+        size: SIZE {
+            cx: width,
+            cy: height,
+        },
+        source: POINT { x: 0, y: 0 },
+    }
+}
+
+/// Factors from 0 to 1 for each column and row, a pixel is the product of both.
+/// `along` gets the pixels from the start of the edge, `depth` those from the
+/// edge inwards.
+fn intensity(
+    edge: Edge,
+    (width, height): (i32, i32),
+    along: impl Fn(f64) -> f64,
+    depth: impl Fn(f64) -> f64,
+) -> (Vec<f64>, Vec<f64>) {
+    let center = |v: i32| f64::from(v) + 0.5;
+    let inwards = |size: i32| {
+        let depth = &depth;
+        (0..size).map(move |v| match edge {
+            Edge::Left | Edge::Top => depth(center(v)),
+            Edge::Right | Edge::Bottom => depth(f64::from(size) - center(v)),
+        })
+    };
+    let along = |size: i32| (0..size).map(|v| along(center(v)));
+    match edge {
+        Edge::Left | Edge::Right => (inwards(width).collect(), along(height).collect()),
+        Edge::Top | Edge::Bottom => (along(width).collect(), inwards(height).collect()),
+    }
+}
+
+/// Falls off from the edge until `depth`.
+fn depth_factor(v: f64, depth: f64) -> f64 {
+    (1.0 - v / depth).max(0.0).powi(2)
+}
+
+/// Falls off to both sides, from the middle of `length`.
+fn spot_factor(v: f64, length: f64) -> f64 {
+    let v = v / length * 2.0 - 1.0;
+    (1.0 - v * v).max(0.0).powi(2)
+}
+
+fn along_and_depth(edge: Edge, (width, height): (i32, i32)) -> (f64, f64) {
+    match edge {
+        Edge::Left | Edge::Right => (height.into(), width.into()),
+        Edge::Top | Edge::Bottom => (width.into(), height.into()),
+    }
+}
+
+/// Brightest at the edge next to the cursor.
+fn spot_intensity(edge: Edge, size: (i32, i32)) -> (Vec<f64>, Vec<f64>) {
+    let (length, depth) = along_and_depth(edge, size);
+    intensity(
+        edge,
+        size,
+        |v| spot_factor(v, length),
+        |v| depth_factor(v, depth),
+    )
+}
+
+/// The flash along the whole edge, which fades into a spot of size `spot`.
+fn strip_intensity(
+    glow: &Glow,
+    frame: &Frame,
+    strip: (i32, i32),
+    spot: (i32, i32),
+) -> (Vec<f64>, Vec<f64>) {
+    let (length, depth) = along_and_depth(glow.edge, spot);
+    let at = match glow.edge {
+        Edge::Left | Edge::Right => glow.at.1 - glow.monitor.top,
+        Edge::Top | Edge::Bottom => glow.at.0 - glow.monitor.left,
+    };
+    let start = at - length / 2.0;
+    intensity(
+        glow.edge,
+        strip,
+        |v| frame.flash.max(frame.spot * spot_factor(v - start, length)),
+        |v| depth_factor(v, depth),
+    )
 }
 
 /// BGRA pixel as layered windows expect it
@@ -546,7 +680,7 @@ mod tests {
     fn glow_is_brightest_at_the_edge() {
         for edge in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
             let (width, height) = glow_size(MONITOR, edge, 1.0);
-            let (columns, rows) = intensity(edge, (width, height));
+            let (columns, rows) = spot_intensity(edge, (width, height));
             let at = |x: i32, y: i32| columns[x as usize] * rows[y as usize];
             let (outer, inner) = match edge {
                 Edge::Left => (at(0, height / 2), at(width - 1, height / 2)),
@@ -557,6 +691,54 @@ mod tests {
             assert!(outer > 0.9 && inner < 0.1, "{edge:?}: {outer} {inner}");
         }
         assert!(premultiplied(1.0) >> 24 == 255 && premultiplied(0.0) == 0);
+    }
+
+    #[test]
+    fn flash_covers_the_whole_edge() {
+        for edge in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
+            let glow = glow(edge, (-2000.0, 100.0));
+            let strip = strip_size(MONITOR, edge);
+            let part = place_strip(&glow, strip);
+            let (x, y) = (part.position.x, part.position.y);
+            let (right, bottom) = (x + part.size.cx, y + part.size.cy);
+            let expected = match edge {
+                Edge::Left => (-2560, 0, -2480, 1440),
+                Edge::Right => (-80, 0, 0, 1440),
+                Edge::Top => (-2560, 0, 0, 80),
+                Edge::Bottom => (-2560, 1360, 0, 1440),
+            };
+            assert_eq!((x, y, right, bottom), expected);
+
+            let frame = Frame {
+                spot: 0.25,
+                flash: 0.5,
+                scale: 1.5,
+            };
+            let spot = glow_size(MONITOR, edge, frame.scale);
+            let (columns, rows) = strip_intensity(&glow, &frame, strip, spot);
+            let (along, depth) = match edge {
+                Edge::Left | Edge::Right => (rows, columns),
+                Edge::Top | Edge::Bottom => (columns, rows),
+            };
+            assert!(along.iter().all(|&v| v == 0.5), "{edge:?}");
+            let brightest = depth.iter().copied().fold(0.0, f64::max);
+            assert!(brightest > 0.9 && depth.contains(&0.0), "{edge:?}");
+        }
+    }
+
+    #[test]
+    fn flash_fades_into_the_spot_at_the_cursor() {
+        let glow = glow(Edge::Top, (-2000.0, 0.0));
+        let frame = Frame {
+            spot: 0.25,
+            flash: 0.01,
+            scale: 1.0,
+        };
+        let strip = strip_size(MONITOR, Edge::Top);
+        let spot = glow_size(MONITOR, Edge::Top, frame.scale);
+        let (along, _) = strip_intensity(&glow, &frame, strip, spot);
+        assert!(along[560] > 0.24);
+        assert_eq!((along[0], along[2000]), (0.01, 0.01));
     }
 
     #[test]
@@ -578,8 +760,8 @@ mod tests {
                 let (push, flash) = request(ms);
                 let hold = push.map(|push| Glow { push, ..at_edge });
                 let now = start + Duration::from_millis(ms.into());
-                let (level, scale) = light.update(hold, flash.then_some(at_edge), now);
-                (ms, level, scale)
+                let frame = light.update(hold, flash.then_some(at_edge), now);
+                (ms, frame.spot.max(frame.flash), frame.scale)
             })
             .collect()
     }

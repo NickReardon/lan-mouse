@@ -441,8 +441,8 @@ device, its certificate fingerprint is saved to the client's "certificate" row
 is connected, the pin is replaced on its next connection.
 
 On Windows, the edge of the screen glows softly while the cursor is near it and
-can cross to another device there. The glow grows with the push, and flashes
-where the cursor leaves and arrives. To turn it off, turn off "Animation effects"
+can cross to another device there. The glow grows with the push. On crossing, the
+whole edge flashes on both devices. To turn this off, turn off "Animation effects"
 in the accessibility settings of Windows. The push needed to cross is set with
 `edge_resistance` (see [Configuration](#configuration)).
 
