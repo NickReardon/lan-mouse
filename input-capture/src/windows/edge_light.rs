@@ -35,6 +35,8 @@ const FADE: Duration = Duration::from_millis(300);
 const FLOOR_LEVEL: f64 = 0.25;
 /// brightness just before a push crosses
 const PUSHED_LEVEL: f64 = 0.85;
+/// brightness of a flash away from the cursor, relative to that next to it
+const FLASH_EDGE_LEVEL: f64 = 0.6;
 /// size of the glow at a full push, relative to that without one
 const PUSHED_SCALE: f64 = 2.0;
 /// the size changes in steps, so that it isn't drawn again for every frame
@@ -145,7 +147,7 @@ impl Drop for EdgeLight {
 struct Frame {
     /// brightness of the spot next to the cursor
     spot: f64,
-    /// brightness of the whole edge of the monitor
+    /// brightness of the flash, which covers the whole edge of the monitor
     flash: f64,
     /// size relative to that without a push
     scale: f64,
@@ -606,7 +608,7 @@ fn spot_intensity(edge: Edge, size: (i32, i32)) -> (Vec<f64>, Vec<f64>) {
     )
 }
 
-/// The flash along the whole edge, which fades into a spot of size `spot`.
+/// The flash along the whole edge, brightest next to the cursor, which fades into a spot of size `spot`.
 fn strip_intensity(
     glow: &Glow,
     frame: &Frame,
@@ -622,7 +624,11 @@ fn strip_intensity(
     intensity(
         glow.edge,
         strip,
-        |v| frame.flash.max(frame.spot * spot_factor(v - start, length)),
+        |v| {
+            let near = spot_factor(v - start, length);
+            let flash = FLASH_EDGE_LEVEL + (1.0 - FLASH_EDGE_LEVEL) * near;
+            (frame.flash * flash).max(frame.spot * near)
+        },
         |v| depth_factor(v, depth),
     )
 }
@@ -720,7 +726,10 @@ mod tests {
                 Edge::Left | Edge::Right => (rows, columns),
                 Edge::Top | Edge::Bottom => (columns, rows),
             };
-            assert!(along.iter().all(|&v| v == 0.5), "{edge:?}");
+            let least = along.iter().copied().fold(1.0, f64::min);
+            let most = along.iter().copied().fold(0.0, f64::max);
+            assert_eq!(least, 0.5 * FLASH_EDGE_LEVEL, "{edge:?}");
+            assert!((0.49..=0.5).contains(&most), "{edge:?}: {most}");
             let brightest = depth.iter().copied().fold(0.0, f64::max);
             assert!(brightest > 0.9 && depth.contains(&0.0), "{edge:?}");
         }
@@ -738,7 +747,8 @@ mod tests {
         let spot = glow_size(MONITOR, Edge::Top, frame.scale);
         let (along, _) = strip_intensity(&glow, &frame, strip, spot);
         assert!(along[560] > 0.24);
-        assert_eq!((along[0], along[2000]), (0.01, 0.01));
+        let far = 0.01 * FLASH_EDGE_LEVEL;
+        assert_eq!((along[0], along[2000]), (far, far));
     }
 
     #[test]
