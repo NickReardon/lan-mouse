@@ -371,6 +371,7 @@ impl CaptureTask {
                         ProtoEvent::Ack(_) if self.active_client == Some(handle) && self.state == State::WaitingForAck => {
                             log::info!("client {handle} acknowledged the connection!");
                             self.state = State::Sending;
+                            capture.confirm_crossing();
                             self.event_tx
                                 .send(ICaptureEvent::ClientEntered(handle))
                                 .expect("channel closed");
@@ -478,6 +479,10 @@ impl CaptureTask {
 
         // enter only capture (for incoming connections)
         if self.get_type(handle) == CaptureType::EnterOnly {
+            if begin {
+                // these only exist while the peer is connected
+                capture.confirm_crossing();
+            }
             // if there is no active outgoing connection at the current capture,
             // we release the capture
             if !self.is_default_capture_at(self.get_pos(handle)) {

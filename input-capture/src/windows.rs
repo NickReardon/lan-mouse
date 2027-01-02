@@ -29,6 +29,10 @@ impl Capture for WindowsInputCapture {
         self.event_thread.set_edge_resistance(distance);
     }
 
+    fn confirm_crossing(&mut self) {
+        self.event_thread.confirm_crossing();
+    }
+
     async fn create(&mut self, edge: ScreenEdge) -> Result<(), CaptureError> {
         self.event_thread.create(edge);
         Ok(())

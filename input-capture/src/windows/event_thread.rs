@@ -89,6 +89,10 @@ impl EventThread {
         self.client_update(ClientUpdate::SetEdgeResistance(distance));
     }
 
+    pub(crate) fn confirm_crossing(&self) {
+        self.client_update(ClientUpdate::ConfirmCrossing);
+    }
+
     pub(crate) fn create(&self, pos: ScreenEdge) {
         self.client_update(ClientUpdate::Create(pos));
     }
@@ -135,6 +139,7 @@ enum ClientUpdate {
         tokio::sync::oneshot::Sender<Result<(), super::CaptureError>>,
     ),
     SetEdgeResistance(f64),
+    ConfirmCrossing,
     Create(ScreenEdge),
     Destroy(ScreenEdge),
 }
@@ -161,6 +166,8 @@ thread_local! {
     static LIGHT: RefCell<Option<EdgeLight>> = const { RefCell::new(None) };
     /// edge that the cursor is near
     static LINGER: Cell<Option<ScreenEdge>> = const { Cell::new(None) };
+    /// flash to show once the client of the current crossing has answered
+    static PENDING_FLASH: Cell<Option<Glow>> = const { Cell::new(None) };
     /// input event channel
     static EVENT_TX: RefCell<Option<Sender<(ScreenEdge, CaptureEvent)>>> = const { RefCell::new(None) };
     /// position of barrier entry
@@ -199,6 +206,15 @@ fn flash_light(glow: Glow) {
     });
 }
 
+fn hold_light(client: Option<ScreenEdge>, glow: Option<Glow>) {
+    LINGER.set(client);
+    LIGHT.with_borrow(|light| {
+        if let Some(light) = light {
+            light.hold(glow);
+        }
+    });
+}
+
 /// Keep the light on while the cursor is near an edge that leads to a client.
 fn update_linger(
     displays: &[Monitor],
@@ -217,7 +233,6 @@ fn update_linger(
     if previous.is_none() && linger.is_none() {
         return;
     }
-    LINGER.set(linger);
     let monitor = displays.iter().find(|d| d.rect.contains(at));
     let glow = linger.zip(monitor).map(|(c, monitor)| Glow {
         monitor: monitor.rect,
@@ -225,11 +240,7 @@ fn update_linger(
         at,
         push: RESISTANCE.get().progress(time),
     });
-    LIGHT.with_borrow(|light| {
-        if let Some(light) = light {
-            light.hold(glow);
-        }
-    });
+    hold_light(linger, glow);
 }
 
 /// Live cursor position in physical pixels, the unit of `MSLLHOOKSTRUCT.pt`.
@@ -428,6 +439,7 @@ fn start_routine(
             match msg.wParam.0 {
                 x if x == RequestType::Exit as usize => break,
                 x if x == RequestType::Release as usize => {
+                    PENDING_FLASH.take();
                     ACTIVE_CLIENT.take();
                 }
                 x if x == RequestType::ClientUpdate as usize => {
@@ -491,12 +503,15 @@ fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
                 let pushed = resistance.push(edges[i], from.rect, curr, mouse_low_level.time);
                 RESISTANCE.set(resistance);
                 if pushed >= 1.0 {
-                    flash_light(Glow {
+                    let glow = Glow {
                         monitor: from.rect,
                         edge: clients[i].pos.edge(),
                         at: from.rect.clamp(curr),
                         push: 1.0,
-                    });
+                    };
+                    // the client may be unreachable, so don't flash yet
+                    hold_light(Some(clients[i]), Some(glow));
+                    PENDING_FLASH.set(Some(glow));
                     return Some(clients[i]);
                 }
             }
@@ -952,6 +967,7 @@ fn update_clients(request: ClientUpdate) {
     match request {
         ClientUpdate::ReleaseAt(pos, fraction, done) => {
             ACTIVE_CLIENT.take();
+            PENDING_FLASH.take();
             let mut resistance = RESISTANCE.get();
             resistance.reset();
             RESISTANCE.set(resistance);
@@ -1034,6 +1050,11 @@ fn update_clients(request: ClientUpdate) {
             log::info!("edge resistance: {distance} px");
             RESISTANCE.set(Resistance::new(distance));
         }
+        ClientUpdate::ConfirmCrossing => {
+            if let Some(glow) = PENDING_FLASH.take() {
+                flash_light(glow);
+            }
+        }
         ClientUpdate::Create(pos) => {
             CLIENTS.with_borrow_mut(|clients| clients.push(pos));
         }
@@ -1041,6 +1062,7 @@ fn update_clients(request: ClientUpdate) {
             if let Some(active_pos) = ACTIVE_CLIENT.get() {
                 if pos == active_pos {
                     let _ = ACTIVE_CLIENT.take();
+                    PENDING_FLASH.take();
                 }
             }
             CLIENTS.with_borrow_mut(|clients| clients.retain(|&c| c != pos));
