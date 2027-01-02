@@ -101,6 +101,7 @@ impl Capture {
             release_bind: Rc::new(RefCell::new(release_bind)),
             edge_resistance,
             state: Default::default(),
+            serial: 0,
             entry_fraction: None,
             last_entry: None,
             window_identifier,
@@ -206,6 +207,7 @@ struct CaptureTask {
     edge_resistance: u32,
     request_rx: Receiver<CaptureRequest>,
     state: State,
+    serial: u32,
     entry_fraction: Option<u16>,
     /// Most recent cursor placement for an incoming crossing.
     last_entry: Option<(ScreenEdge, u16, Instant)>,
@@ -216,6 +218,15 @@ struct CaptureTask {
 /// A peer configured in both directions reports one crossing twice: `Leave`
 /// to our capture and `Enter` to our emulation, with the same position.
 const DUPLICATE_ENTRY_WINDOW: Duration = Duration::from_millis(100);
+
+fn next_serial(current: u32) -> u32 {
+    current.wrapping_add(1).max(1)
+}
+
+fn matches_crossing(current: Option<u32>, received: u32) -> bool {
+    // Older peers always reply with zero.
+    current == Some(received) || received == 0
+}
 
 impl CaptureTask {
     /// Place the cursor for an incoming crossing, skipping a repeat of the
@@ -329,6 +340,13 @@ impl CaptureTask {
 
         let r = self.do_capture_session(&mut capture).await;
 
+        // A re-enabled capture starts a new crossing even for the same client.
+        if self.active_client.is_some() {
+            if let Err(e) = self.release_capture(&mut capture).await {
+                log::warn!("could not release capture on shutdown: {e}");
+            }
+        }
+
         // FIXME replace with async drop when stabilized
         capture.terminate().await?;
 
@@ -366,9 +384,9 @@ impl CaptureTask {
                     }
 
                     match event {
-                        // connection acknowlegded => set state to Sending
-                        // (a late `Ack` may arrive after the client was already left)
-                        ProtoEvent::Ack(_) if self.active_client == Some(handle) && self.state == State::WaitingForAck => {
+                        ProtoEvent::Ack(serial) if self.active_client == Some(handle)
+                            && self.state == State::WaitingForAck
+                            && matches_crossing(Some(self.serial), serial) => {
                             log::info!("client {handle} acknowledged the connection!");
                             self.state = State::Sending;
                             capture.confirm_crossing();
@@ -376,11 +394,14 @@ impl CaptureTask {
                                 .send(ICaptureEvent::ClientEntered(handle))
                                 .expect("channel closed");
                         }
-                        // client disconnected
-                        ProtoEvent::Leave(_, fraction) => {
+                        ProtoEvent::Leave(serial, fraction) => {
                             // The peer's connection outlives a deleted or deactivated
                             // client, so only the active client is known to have a capture.
                             let was_active = self.active_client == Some(handle);
+                            // An ended crossing must not release a pending EnterOnly capture.
+                            if !matches_crossing(was_active.then_some(self.serial), serial) {
+                                continue;
+                            }
                             if capture.active_pos().is_some() {
                                 log::info!("releasing capture: left remote client device region");
                             }
@@ -495,22 +516,20 @@ impl CaptureTask {
 
         // activated a new client
         if begin && Some(handle) != self.active_client {
+            self.serial = next_serial(self.serial);
             self.entry_fraction = fraction;
             self.state = State::WaitingForAck;
             self.active_client.replace(handle);
         }
 
-        let opposite_pos = to_proto_pos(self.get_pos(handle).pos.opposite());
-
         let event = match event {
-            CaptureEvent::Begin | CaptureEvent::BeginAt(_) => {
-                ProtoEvent::Enter(opposite_pos, self.entry_fraction)
+            CaptureEvent::Input(e) if self.state == State::Sending => ProtoEvent::Input(e),
+            // Until acknowledged, repeat the original Enter only for the active crossing.
+            _ if self.active_client == Some(handle) => {
+                let opposite_pos = to_proto_pos(self.get_pos(handle).pos.opposite());
+                ProtoEvent::Enter(opposite_pos, self.entry_fraction, self.serial)
             }
-            CaptureEvent::Input(e) => match self.state {
-                // connection not acknowledged, repeat `Enter` event
-                State::WaitingForAck => ProtoEvent::Enter(opposite_pos, self.entry_fraction),
-                State::Sending => ProtoEvent::Input(e),
-            },
+            _ => return Ok(()),
         };
 
         if let Err(e) = self.conn.send(event, handle).await {
@@ -587,7 +606,11 @@ impl CaptureTask {
             }
 
             log::info!("sending Leave event to client {handle}");
-            if let Err(e) = self.conn.send(ProtoEvent::Leave(0, None), handle).await {
+            if let Err(e) = self
+                .conn
+                .send(ProtoEvent::Leave(self.serial, None), handle)
+                .await
+            {
                 log::warn!("failed to send Leave to client {handle}: {e}");
             }
         }
@@ -644,5 +667,27 @@ impl<T> Drop for DropGuard<T> {
         self.tx
             .send(self.on_drop.take().expect("item"))
             .expect("channel closed");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ack_and_leave_must_match_the_crossing_or_be_unnumbered() {
+        assert!(matches_crossing(Some(2), 2));
+        assert!(!matches_crossing(Some(2), 1));
+        assert!(!matches_crossing(Some(2), 3));
+        assert!(matches_crossing(Some(2), 0));
+        assert!(!matches_crossing(None, 2));
+        assert!(matches_crossing(None, 0));
+    }
+
+    #[test]
+    fn crossing_serial_skips_zero() {
+        assert_eq!(next_serial(0), 1);
+        assert_eq!(next_serial(1), 2);
+        assert_eq!(next_serial(u32::MAX), 1);
     }
 }

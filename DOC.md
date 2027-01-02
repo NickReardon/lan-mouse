@@ -203,14 +203,20 @@ segment of the destination's outer edge. Exact corner positions are inset too.
 
 ### Wire format
 
-The input protocol crate is version 0.5.0. Enter and Leave retain their original
-wire prefix and optionally append a presence byte (1) and a network-order u16
-coordinate. Receive buffers are zeroed before each datagram so old packets have
-no coordinate. Legacy peers ignore the extra bytes and retain their previous
-cursor behavior; both peers need the new build for proportional transitions.
-Linux backends retain their existing behavior in this first implementation.
-The original entry coordinate is retained through Enter retransmissions, and
-receivers position only once per capture session.
+In input protocol crate 0.5.1, `Enter` carries the edge, a presence byte, a u16
+coordinate (zero when absent), and a nonzero u32 crossing serial in network byte
+order. Retries keep the coordinate and serial. The receiver echoes the serial in
+`Ack` after placement, or immediately if there is no coordinate. Either side can
+end the crossing with `Leave` using that serial and an optional return coordinate.
+`Leave` gets no reply. The `Leave` and `Ack` layouts are unchanged.
+
+A newer `Enter` starts a fresh placement even if `Leave` was lost. If the latest
+numbered crossing has ended, a retry of that `Enter` gets another `Leave` without
+a coordinate. The receiver ignores older serials and forgets the latest serial
+on timeout or reconnect.
+Older receivers ignore the appended serial. Zero-padding older packets gives
+them serial zero, so mixed builds remain compatible but cannot reliably
+distinguish crossings. Linux backends retain their existing cursor behavior.
 
 Manual verification (not yet performed): on a Windows/macOS pair, test both
 control directions and all four edges at 10%, 50%, and 90%; move along the remote

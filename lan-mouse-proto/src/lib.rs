@@ -48,13 +48,11 @@ impl Display for Position {
 /// main lan-mouse protocol event type
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ProtoEvent {
-    /// notify a client that the cursor entered its region at the given position
-    /// [`ProtoEvent::Ack`] with the same serial is used for synchronization between devices
-    Enter(Position, Option<u16>),
-    /// notify a client that the cursor left its region
-    /// [`ProtoEvent::Ack`] with the same serial is used for synchronization between devices
+    /// Enter an edge at an optional coordinate. Serial zero denotes an unnumbered crossing.
+    Enter(Position, Option<u16>, u32),
+    /// End the given crossing, optionally returning at a new coordinate.
     Leave(u32, Option<u16>),
-    /// acknowledge of an [`ProtoEvent::Enter`] or [`ProtoEvent::Leave`] event
+    /// Acknowledge an [`ProtoEvent::Enter`] by its serial once placement is complete.
     Ack(u32),
     /// Input event
     Input(InputEvent),
@@ -88,7 +86,9 @@ pub enum ProtoEvent {
 impl Display for ProtoEvent {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
-            ProtoEvent::Enter(s, fraction) => write!(f, "Enter({s}, {fraction:?})"),
+            ProtoEvent::Enter(pos, fraction, serial) => {
+                write!(f, "Enter({pos}, {fraction:?}, {serial})")
+            }
             ProtoEvent::Leave(s, fraction) => write!(f, "Leave({s}, {fraction:?})"),
             ProtoEvent::Ack(s) => write!(f, "Ack({s})"),
             ProtoEvent::Input(e) => write!(f, "{e}"),
@@ -203,6 +203,7 @@ impl TryFrom<[u8; MAX_EVENT_SIZE]> for ProtoEvent {
             EventType::Enter => Ok(Self::Enter(
                 decode_u8(&mut buf)?.try_into()?,
                 decode_fraction(&mut buf)?,
+                decode_u32(&mut buf)?,
             )),
             EventType::Leave => Ok(Self::Leave(
                 decode_u32(&mut buf)?,
@@ -281,13 +282,17 @@ impl From<ProtoEvent> for ([u8; MAX_EVENT_SIZE], usize) {
                 },
                 ProtoEvent::Ping => {}
                 ProtoEvent::Pong(alive) => encode_u8(buf, len, alive as u8),
-                ProtoEvent::Enter(pos, fraction) => {
+                ProtoEvent::Enter(pos, fraction, serial) => {
                     encode_u8(buf, len, pos as u8);
+                    // Keep the serial at a fixed offset even without a coordinate.
                     encode_fraction(buf, len, fraction);
+                    encode_u32(buf, len, serial);
                 }
                 ProtoEvent::Leave(serial, fraction) => {
                     encode_u32(buf, len, serial);
-                    encode_fraction(buf, len, fraction);
+                    if fraction.is_some() {
+                        encode_fraction(buf, len, fraction);
+                    }
                 }
                 ProtoEvent::Ack(serial) => encode_u32(buf, len, serial),
                 ProtoEvent::Hello { commit } => {
@@ -349,17 +354,14 @@ encode_impl!(f64);
 // The receive path zero-pads legacy packets. An explicit presence byte keeps
 // old Enter/Leave packets distinct from a valid coordinate of zero.
 fn decode_fraction(buf: &mut &[u8]) -> Result<Option<u16>, ProtocolError> {
-    Ok(if decode_u8(buf)? == 1 {
-        Some(decode_u16(buf)?)
-    } else {
-        None
-    })
+    let present = decode_u8(buf)? == 1;
+    let fraction = decode_u16(buf)?;
+    Ok(present.then_some(fraction))
 }
+
 fn encode_fraction(buf: &mut &mut [u8], len: &mut usize, fraction: Option<u16>) {
-    if let Some(fraction) = fraction {
-        encode_u8(buf, len, 1);
-        encode_u16(buf, len, fraction);
-    }
+    encode_u8(buf, len, u8::from(fraction.is_some()));
+    encode_u16(buf, len, fraction.unwrap_or_default());
 }
 
 #[cfg(test)]

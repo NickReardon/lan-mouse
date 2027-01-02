@@ -504,6 +504,8 @@ impl Service {
                 addr,
                 pos,
                 fraction,
+                serial,
+                placement,
                 fingerprint,
             } => {
                 if let Some(fraction) = fraction {
@@ -513,7 +515,7 @@ impl Service {
                             "could not position cursor for incoming peer {addr}; continuing with existing position"
                         );
                     }
-                    self.emulation.entry_ready(addr);
+                    self.emulation.entry_ready(addr, serial, placement);
                 }
                 // check if already registered
                 if !self.incoming_conns.contains(&addr) {
