@@ -12,7 +12,7 @@ use core_graphics::{
     base::{CGError, kCGErrorSuccess},
     display::{CGDisplay, CGPoint},
     event::{
-        CGEvent, CGEventFlags, CGEventTap, CGEventTapLocation, CGEventTapOptions,
+        CGEvent, CGEventField, CGEventFlags, CGEventTap, CGEventTapLocation, CGEventTapOptions,
         CGEventTapPlacement, CGEventTapProxy, CGEventType, CallbackResult, EventField,
     },
     event_source::{CGEventSource, CGEventSourceStateID},
@@ -34,7 +34,7 @@ use std::{
 };
 use tokio::sync::{
     Mutex,
-    mpsc::{self, Receiver, Sender},
+    mpsc::{self, UnboundedReceiver, UnboundedSender},
     oneshot,
 };
 
@@ -89,11 +89,22 @@ impl InputCaptureState {
         let relative_x = event.get_double_value_field(EventField::MOUSE_EVENT_DELTA_X);
         let relative_y = event.get_double_value_field(EventField::MOUSE_EVENT_DELTA_Y);
 
+        // The cursor can rest exactly on the left / top bound, so the motion
+        // must also point towards the barrier. Otherwise moving along the
+        // edge would count as crossing it.
         for &position in self.active_clients.iter() {
-            if (position == Position::Left && (location.x + relative_x) <= self.bounds.xmin)
-                || (position == Position::Right && (location.x + relative_x) >= self.bounds.xmax)
-                || (position == Position::Top && (location.y + relative_y) <= self.bounds.ymin)
-                || (position == Position::Bottom && (location.y + relative_y) >= self.bounds.ymax)
+            if (position == Position::Left
+                && relative_x < 0.0
+                && (location.x + relative_x) <= self.bounds.xmin)
+                || (position == Position::Right
+                    && relative_x > 0.0
+                    && (location.x + relative_x) >= self.bounds.xmax)
+                || (position == Position::Top
+                    && relative_y < 0.0
+                    && (location.y + relative_y) <= self.bounds.ymin)
+                || (position == Position::Bottom
+                    && relative_y > 0.0
+                    && (location.y + relative_y) >= self.bounds.ymax)
             {
                 log::debug!("Crossed barrier into position: {position:?}");
                 return Some(position);
@@ -272,12 +283,26 @@ fn get_events(
     result: &mut Vec<CaptureEvent>,
     modifier_state: &mut XMods,
 ) -> Result<(), CaptureError> {
+    /// Send the device's motion before pointer speed and acceleration: the
+    /// receiving machine applies its own, as it does for a local mouse.
     fn map_pointer_event(ev: &CGEvent) -> PointerEvent {
-        PointerEvent::Motion {
-            time: 0,
-            dx: ev.get_double_value_field(EventField::MOUSE_EVENT_DELTA_X),
-            dy: ev.get_double_value_field(EventField::MOUSE_EVENT_DELTA_Y),
-        }
+        // kCGEventUnacceleratedPointerMovementX/Y (macOS 10.15.1+), not in the
+        // core-graphics crate.
+        const UNACCELERATED_POINTER_MOVEMENT_X: CGEventField = 170;
+        const UNACCELERATED_POINTER_MOVEMENT_Y: CGEventField = 171;
+        let dx = ev.get_integer_value_field(UNACCELERATED_POINTER_MOVEMENT_X);
+        let dy = ev.get_integer_value_field(UNACCELERATED_POINTER_MOVEMENT_Y);
+        let (dx, dy) = if dx != 0 || dy != 0 {
+            (dx as f64, dy as f64)
+        } else {
+            // Older macOS, or an event without device motion (synthetic):
+            // the accelerated delta is all there is.
+            (
+                ev.get_double_value_field(EventField::MOUSE_EVENT_DELTA_X),
+                ev.get_double_value_field(EventField::MOUSE_EVENT_DELTA_Y),
+            )
+        };
+        PointerEvent::Motion { time: 0, dx, dy }
     }
 
     fn map_key(ev: &CGEvent) -> Result<u32, CaptureError> {
@@ -416,11 +441,20 @@ fn get_events(
             })))
         }
         CGEventType::ScrollWheel => {
+            // macOS scroll deltas use the opposite sign convention
+            // from evdev when Natural Scrolling is OFF. When it is ON
+            // the system already negates the deltas, matching evdev.
+            // Field 137 = isDirectionInvertedFromDevice (non-zero when
+            // Natural Scrolling is active).
+            const DIRECTION_INVERTED_FROM_DEVICE: CGEventField = 137;
+            let natural = ev.get_integer_value_field(DIRECTION_INVERTED_FROM_DEVICE) != 0;
+            let sign: i64 = if natural { 1 } else { -1 };
+
             if ev.get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_IS_CONTINUOUS) != 0 {
-                let v =
-                    ev.get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_1);
-                let h =
-                    ev.get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_2);
+                let v = -sign
+                    * ev.get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_1);
+                let h = -sign
+                    * ev.get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_2);
                 if v != 0 {
                     result.push(CaptureEvent::Input(Event::Pointer(PointerEvent::Axis {
                         time: 0,
@@ -439,8 +473,10 @@ fn get_events(
                 // line based scrolling
                 const LINES_PER_STEP: i32 = 3;
                 const V120_STEPS_PER_LINE: i32 = 120 / LINES_PER_STEP;
-                let v = ev.get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_1);
-                let h = ev.get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_2);
+                let v =
+                    sign * ev.get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_1);
+                let h =
+                    sign * ev.get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_2);
                 if v != 0 {
                     result.push(CaptureEvent::Input(Event::Pointer(
                         PointerEvent::AxisDiscrete120 {
@@ -466,8 +502,8 @@ fn get_events(
 
 fn create_event_tap<'a>(
     client_state: Arc<Mutex<InputCaptureState>>,
-    notify_tx: Sender<ProducerEvent>,
-    event_tx: Sender<(Position, CaptureEvent)>,
+    notify_tx: UnboundedSender<ProducerEvent>,
+    event_tx: UnboundedSender<(Position, CaptureEvent)>,
 ) -> Result<CGEventTap<'a>, MacosCaptureCreationError> {
     // Shared slot for the tap's mach port pointer. Stored as `usize`
     // because raw pointers aren't `Send`, but the integer
@@ -544,7 +580,7 @@ fn create_event_tap<'a>(
                 state.current_pos = None;
             }
             notify_tx
-                .blocking_send(ProducerEvent::EventTapDisabled)
+                .send(ProducerEvent::EventTapDisabled)
                 .unwrap_or_else(|e| {
                     log::error!("Failed to send notification: {e}");
                 });
@@ -599,7 +635,7 @@ fn create_event_tap<'a>(
                 );
                 res_events.push(CaptureEvent::BeginAt(fraction));
                 notify_tx
-                    .blocking_send(ProducerEvent::Grab(new_pos))
+                    .send(ProducerEvent::Grab(new_pos))
                     .expect("Failed to send notification");
             }
         }
@@ -608,7 +644,7 @@ fn create_event_tap<'a>(
             res_events.iter().for_each(|e| {
                 // error must be ignored, since the event channel
                 // may already be closed when the InputCapture instance is dropped.
-                let _ = event_tx.blocking_send((pos, *e));
+                let _ = event_tx.send((pos, *e));
             });
             // Returning Drop should stop the event from being processed
             // but core fundation still returns the event
@@ -649,8 +685,8 @@ fn create_event_tap<'a>(
 
 fn event_tap_thread(
     client_state: Arc<Mutex<InputCaptureState>>,
-    event_tx: Sender<(Position, CaptureEvent)>,
-    notify_tx: Sender<ProducerEvent>,
+    event_tx: UnboundedSender<(Position, CaptureEvent)>,
+    notify_tx: UnboundedSender<ProducerEvent>,
     ready: std::sync::mpsc::Sender<Result<CFRunLoop, MacosCaptureCreationError>>,
     exit: oneshot::Sender<()>,
 ) {
@@ -692,7 +728,7 @@ fn event_tap_thread(
         // Reclaim the leaked sender Box so we don't leak a tokio
         // channel sender on every capture create/destroy cycle.
         drop(Box::from_raw(
-            display_user_info as *mut Sender<ProducerEvent>,
+            display_user_info as *mut UnboundedSender<ProducerEvent>,
         ));
     }
 
@@ -713,20 +749,20 @@ extern "C" fn display_reconfiguration_callback(_display: u32, flags: u32, user_i
     if user_info.is_null() {
         return;
     }
-    // SAFETY: user_info is a Box::into_raw of Sender<ProducerEvent>
+    // SAFETY: user_info is a Box::into_raw of UnboundedSender<ProducerEvent>
     // owned by `event_tap_thread`. It's valid for the lifetime of
     // that thread; the registration is removed before the box is
     // freed. The callback only fires while the run loop is running
     // on that thread, so we know the box is live here.
-    let sender = unsafe { &*(user_info as *const Sender<ProducerEvent>) };
-    if let Err(e) = sender.blocking_send(ProducerEvent::DisplayReconfigured) {
+    let sender = unsafe { &*(user_info as *const UnboundedSender<ProducerEvent>) };
+    if let Err(e) = sender.send(ProducerEvent::DisplayReconfigured) {
         log::warn!("failed to notify display reconfiguration: {e}");
     }
 }
 
 pub struct MacOSInputCapture {
-    event_rx: Receiver<(Position, CaptureEvent)>,
-    notify_tx: Sender<ProducerEvent>,
+    event_rx: UnboundedReceiver<(Position, CaptureEvent)>,
+    notify_tx: UnboundedSender<ProducerEvent>,
     run_loop: CFRunLoop,
 }
 
@@ -735,8 +771,10 @@ impl MacOSInputCapture {
         request_macos_capture_permissions()?;
 
         let state = Arc::new(Mutex::new(InputCaptureState::new()?));
-        let (event_tx, event_rx) = mpsc::channel(32);
-        let (notify_tx, mut notify_rx) = mpsc::channel(32);
+        // The tap holds state while sending. Neither queue can wait for space
+        // while release_at waits for state and the daemon stops draining input.
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let (notify_tx, mut notify_rx) = mpsc::unbounded_channel();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let (tap_exit_tx, mut tap_exit_rx) = oneshot::channel();
 
@@ -828,31 +866,20 @@ impl Drop for MacOSInputCapture {
 #[async_trait]
 impl Capture for MacOSInputCapture {
     async fn create(&mut self, pos: Position) -> Result<(), CaptureError> {
-        let notify_tx = self.notify_tx.clone();
-        tokio::task::spawn_local(async move {
-            log::debug!("creating capture, {pos}");
-            let _ = notify_tx.send(ProducerEvent::Create(pos)).await;
-            log::debug!("done !");
-        });
+        log::debug!("creating capture, {pos}");
+        let _ = self.notify_tx.send(ProducerEvent::Create(pos));
         Ok(())
     }
 
     async fn destroy(&mut self, pos: Position) -> Result<(), CaptureError> {
-        let notify_tx = self.notify_tx.clone();
-        tokio::task::spawn_local(async move {
-            log::debug!("destroying capture {pos}");
-            let _ = notify_tx.send(ProducerEvent::Destroy(pos)).await;
-            log::debug!("done !");
-        });
+        log::debug!("destroying capture {pos}");
+        let _ = self.notify_tx.send(ProducerEvent::Destroy(pos));
         Ok(())
     }
 
     async fn release(&mut self) -> Result<(), CaptureError> {
-        let notify_tx = self.notify_tx.clone();
-        tokio::task::spawn_local(async move {
-            log::debug!("notifying Release");
-            let _ = notify_tx.send(ProducerEvent::Release).await;
-        });
+        log::debug!("notifying Release");
+        let _ = self.notify_tx.send(ProducerEvent::Release);
         Ok(())
     }
 
@@ -860,7 +887,6 @@ impl Capture for MacOSInputCapture {
         let (tx, rx) = oneshot::channel();
         self.notify_tx
             .send(ProducerEvent::ReleaseAt(pos, fraction, tx))
-            .await
             .map_err(|_| CaptureError::ActivationClosed)?;
         rx.await.map_err(|_| CaptureError::ActivationClosed)
     }

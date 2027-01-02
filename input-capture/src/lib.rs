@@ -2,6 +2,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     fmt::Display,
     mem::swap,
+    sync::{Arc, Mutex},
     task::{Poll, ready},
 };
 
@@ -138,7 +139,18 @@ pub struct InputCapture {
     id_map: HashMap<CaptureHandle, Position>,
     /// pending events
     pending: VecDeque<(CaptureHandle, CaptureEvent)>,
+    /// currently active capture (if any)
+    active: Option<Position>,
 }
+
+/// identifies the window that portal dialogs are attached to
+#[cfg(libei)]
+pub use ashpd::WindowIdentifierType as WindowIdentifier;
+
+/// no portal backend available -> there is never a window to attach to
+#[cfg(not(libei))]
+#[derive(Clone, Debug)]
+pub enum WindowIdentifier {}
 
 impl InputCapture {
     /// create a new client with the given id
@@ -156,6 +168,10 @@ impl InputCapture {
         }
     }
 
+    pub fn active_pos(&self) -> Option<Position> {
+        self.active
+    }
+
     /// destroy the client with the given id, if it exists
     pub async fn destroy(&mut self, id: CaptureHandle) -> Result<(), CaptureError> {
         let pos = self
@@ -164,6 +180,7 @@ impl InputCapture {
             .expect("no position for this handle");
 
         log::debug!("destroying capture {id} @ {pos}");
+        self.pending.retain(|&(handle, _)| handle != id);
         let remaining = self.position_map.get_mut(&pos).expect("id vector");
         remaining.retain(|&i| i != id);
 
@@ -178,12 +195,14 @@ impl InputCapture {
 
     /// release mouse
     pub async fn release(&mut self) -> Result<(), CaptureError> {
+        self.active.take();
         self.pressed_keys.clear();
         self.capture.release().await
     }
 
     /// Release at the relative coordinate on the given local edge.
     pub async fn release_at(&mut self, pos: Position, fraction: u16) -> Result<(), CaptureError> {
+        self.active.take();
         self.pressed_keys.clear();
         self.capture.release_at(pos, fraction).await
     }
@@ -207,9 +226,13 @@ impl InputCapture {
     }
 
     /// creates a new [`InputCapture`]
-    pub async fn new(backend: Option<Backend>) -> Result<Self, CaptureCreationError> {
-        let capture = create(backend).await?;
+    pub async fn new(
+        backend: Option<Backend>,
+        window_identifier: Arc<Mutex<Option<WindowIdentifier>>>,
+    ) -> Result<Self, CaptureCreationError> {
+        let capture = create(backend, window_identifier).await?;
         Ok(Self {
+            active: None,
             capture,
             id_map: Default::default(),
             pending: Default::default(),
@@ -265,6 +288,11 @@ impl Stream for InputCapture {
             self.update_pressed_keys(key, state);
         }
 
+        // note active capture
+        if let CaptureEvent::Begin | CaptureEvent::BeginAt(_) = event {
+            self.active = Some(pos);
+        }
+
         let len = self
             .position_map
             .get(&pos)
@@ -272,7 +300,11 @@ impl Stream for InputCapture {
             .unwrap_or(0);
 
         match len {
-            0 => Poll::Pending,
+            0 => {
+                // the backend was ready, so it did not register the waker
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
             1 => Poll::Ready(Some(Ok((
                 self.position_map.get(&pos).expect("no id")[0],
                 event,
@@ -315,13 +347,13 @@ trait Capture: Stream<Item = Result<(Position, CaptureEvent), CaptureError>> + U
 
 async fn create_backend(
     backend: Backend,
-) -> Result<
-    Box<dyn Capture<Item = Result<(Position, CaptureEvent), CaptureError>>>,
-    CaptureCreationError,
-> {
+    _window_identifier: Arc<Mutex<Option<WindowIdentifier>>>,
+) -> Result<Box<dyn Capture>, CaptureCreationError> {
     match backend {
         #[cfg(libei)]
-        Backend::InputCapturePortal => Ok(Box::new(libei::LibeiInputCapture::new().await?)),
+        Backend::InputCapturePortal => Ok(Box::new(
+            libei::LibeiInputCapture::new(_window_identifier).await?,
+        )),
         #[cfg(layer_shell)]
         Backend::LayerShell => Ok(Box::new(layer_shell::LayerShellInputCapture::new()?)),
         #[cfg(x11)]
@@ -336,12 +368,10 @@ async fn create_backend(
 
 async fn create(
     backend: Option<Backend>,
-) -> Result<
-    Box<dyn Capture<Item = Result<(Position, CaptureEvent), CaptureError>>>,
-    CaptureCreationError,
-> {
+    window_identifier: Arc<Mutex<Option<WindowIdentifier>>>,
+) -> Result<Box<dyn Capture>, CaptureCreationError> {
     if let Some(backend) = backend {
-        let b = create_backend(backend).await;
+        let b = create_backend(backend, window_identifier).await;
         if b.is_ok() {
             log::info!("using capture backend: {backend}");
         }
@@ -360,7 +390,7 @@ async fn create(
         #[cfg(target_os = "macos")]
         Backend::MacOs,
     ] {
-        match create_backend(backend).await {
+        match create_backend(backend, window_identifier.clone()).await {
             Ok(b) => {
                 log::info!("using capture backend: {backend}");
                 return Ok(b);
@@ -370,4 +400,97 @@ async fn create(
         }
     }
     Err(CaptureCreationError::NoAvailableBackend)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{pin::Pin, task::Context, time::Duration};
+    use tokio::{
+        sync::mpsc,
+        task::{LocalSet, spawn_local},
+        time::timeout,
+    };
+
+    struct TestCapture(mpsc::Receiver<(Position, CaptureEvent)>);
+
+    impl Stream for TestCapture {
+        type Item = Result<(Position, CaptureEvent), CaptureError>;
+
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            self.0.poll_recv(cx).map(|e| e.map(Ok))
+        }
+    }
+
+    #[async_trait]
+    impl Capture for TestCapture {
+        async fn create(&mut self, _: Position) -> Result<(), CaptureError> {
+            Ok(())
+        }
+        async fn destroy(&mut self, _: Position) -> Result<(), CaptureError> {
+            Ok(())
+        }
+        async fn release(&mut self) -> Result<(), CaptureError> {
+            Ok(())
+        }
+        async fn release_at(&mut self, _: Position, _: u16) -> Result<(), CaptureError> {
+            Ok(())
+        }
+        async fn terminate(&mut self) -> Result<(), CaptureError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn destroy_only_discards_pending_events_for_that_handle() {
+        let mut capture = InputCapture::new(Some(Backend::Dummy), Default::default())
+            .await
+            .unwrap();
+        for id in 1..=3 {
+            capture.create(id, Position::Left).await.unwrap();
+        }
+        assert_eq!(
+            capture.next().await.unwrap().unwrap(),
+            (1, CaptureEvent::Begin)
+        );
+        capture.destroy(2).await.unwrap();
+        assert_eq!(
+            capture.next().await.unwrap().unwrap(),
+            (3, CaptureEvent::Begin)
+        );
+        assert!(capture.pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn event_without_capture_does_not_stall_the_stream() {
+        let (tx, rx) = mpsc::channel(10);
+        let mut capture = InputCapture {
+            capture: Box::new(TestCapture(rx)),
+            pressed_keys: Default::default(),
+            position_map: Default::default(),
+            id_map: Default::default(),
+            pending: Default::default(),
+            active: None,
+        };
+        capture.create(1, Position::Left).await.unwrap();
+        capture.create(2, Position::Right).await.unwrap();
+        capture.destroy(1).await.unwrap();
+
+        // still queued by the backend when the capture was destroyed
+        tx.send((Position::Left, CaptureEvent::Begin))
+            .await
+            .unwrap();
+        let test = async {
+            // in its own task, so that only the stream can wake it
+            let next = spawn_local(async move { capture.next().await });
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            tx.send((Position::Right, CaptureEvent::Begin))
+                .await
+                .unwrap();
+            let event = timeout(Duration::from_secs(1), next).await;
+            let event = event.expect("stalled").unwrap().unwrap().unwrap();
+            assert_eq!(event, (2, CaptureEvent::Begin));
+        };
+        LocalSet::new().run_until(test).await;
+    }
 }

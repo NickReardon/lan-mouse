@@ -1,20 +1,25 @@
 [package]
 name = "input-emulation"
 description = "cross-platform input emulation library used by lan-mouse"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/feschber/lan-mouse"
 
+# Only the lan-mouse release is tagged: GitHub fires no workflow events
+# when more than three tags are pushed at once.
+[package.metadata.release]
+tag = false
+
 [[example]]
-name = "keymap_fd_churn"
+name = "double_click"
 required-features = ["wlroots"]
 
 [dependencies]
 async-trait = "0.1.80"
 futures = "0.3.28"
 log = "0.4.22"
-input-event = { path = "../input-event", version = "0.4.0" }
+input-event = { path = "../input-event", version = "0.5.0" }
 thiserror = "2.0.0"
 tokio = { version = "1.32.0", features = [
     "io-util",
@@ -50,6 +55,7 @@ ashpd = { version = "0.13.9", default-features = false, features = [
     "tokio",
 ], optional = true }
 reis = { version = "0.7.0", features = ["tokio"], optional = true }
+evdev = { version = "0.13", optional = true }
 
 [target.'cfg(target_os="macos")'.dependencies]
 bitflags = "2.6.0"
@@ -80,3 +86,4 @@ wlroots = [
 x11 = ["dep:x11"]
 remote_desktop_portal = ["dep:ashpd"]
 libei = ["dep:reis", "dep:ashpd"]
+uinput = ["dep:evdev"]
