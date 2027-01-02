@@ -69,6 +69,20 @@
 				</property>
 			</object>
 		</child>
+		<!-- one or all monitors -->
+		<child>
+			<object class="AdwActionRow" id="all_monitors_row">
+				<property name="title" translatable="yes">use all monitors</property>
+				<property name="subtitle" translatable="yes">cross at the outer edge of all monitors instead of a single one</property>
+				<property name="activatable-widget">all_monitors_switch</property>
+				<property name="visible">false</property>
+				<child>
+					<object class="GtkSwitch" id="all_monitors_switch">
+						<property name="valign">center</property>
+					</object>
+				</child>
+			</object>
+		</child>
 		<!-- pinned certificate -->
 		<child>
 			<object class="AdwActionRow" id="fingerprint_row">

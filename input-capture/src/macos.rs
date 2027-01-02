@@ -1,4 +1,6 @@
-use super::{Capture, CaptureError, CaptureEvent, Position, error::MacosCaptureCreationError};
+use super::{
+    Capture, CaptureError, CaptureEvent, Position, ScreenEdge, error::MacosCaptureCreationError,
+};
 use async_trait::async_trait;
 use bitflags::bitflags;
 use core_foundation::{
@@ -865,15 +867,15 @@ impl Drop for MacOSInputCapture {
 
 #[async_trait]
 impl Capture for MacOSInputCapture {
-    async fn create(&mut self, pos: Position) -> Result<(), CaptureError> {
-        log::debug!("creating capture, {pos}");
-        let _ = self.notify_tx.send(ProducerEvent::Create(pos));
+    async fn create(&mut self, edge: ScreenEdge) -> Result<(), CaptureError> {
+        log::debug!("creating capture, {edge}");
+        let _ = self.notify_tx.send(ProducerEvent::Create(edge.pos));
         Ok(())
     }
 
-    async fn destroy(&mut self, pos: Position) -> Result<(), CaptureError> {
-        log::debug!("destroying capture {pos}");
-        let _ = self.notify_tx.send(ProducerEvent::Destroy(pos));
+    async fn destroy(&mut self, edge: ScreenEdge) -> Result<(), CaptureError> {
+        log::debug!("destroying capture {edge}");
+        let _ = self.notify_tx.send(ProducerEvent::Destroy(edge.pos));
         Ok(())
     }
 
@@ -883,10 +885,10 @@ impl Capture for MacOSInputCapture {
         Ok(())
     }
 
-    async fn release_at(&mut self, pos: Position, fraction: u16) -> Result<(), CaptureError> {
+    async fn release_at(&mut self, edge: ScreenEdge, fraction: u16) -> Result<(), CaptureError> {
         let (tx, rx) = oneshot::channel();
         self.notify_tx
-            .send(ProducerEvent::ReleaseAt(pos, fraction, tx))
+            .send(ProducerEvent::ReleaseAt(edge.pos, fraction, tx))
             .map_err(|_| CaptureError::ActivationClosed)?;
         rx.await.map_err(|_| CaptureError::ActivationClosed)
     }
@@ -897,12 +899,12 @@ impl Capture for MacOSInputCapture {
 }
 
 impl Stream for MacOSInputCapture {
-    type Item = Result<(Position, CaptureEvent), CaptureError>;
+    type Item = Result<(ScreenEdge, CaptureEvent), CaptureError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         match ready!(self.event_rx.poll_recv(cx)) {
             None => Poll::Ready(None),
-            Some(e) => Poll::Ready(Some(Ok(e))),
+            Some((pos, e)) => Poll::Ready(Some(Ok((pos.into(), e)))),
         }
     }
 }

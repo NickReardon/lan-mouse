@@ -12,7 +12,7 @@ use gtk::{
 
 use lan_mouse_ipc::{
     ClientConfig, ClientHandle, ClientState, DEFAULT_PORT, FrontendRequest, FrontendRequestWriter,
-    Position,
+    Monitor, MonitorChoice, Placement, Position,
 };
 
 use crate::{
@@ -121,19 +121,33 @@ impl Window {
 
     fn setup_arrangement(&self) {
         self.imp().arrangement.connect_closure(
-            "request-move",
+            "request-placements",
             false,
             closure_local!(
                 #[weak(rename_to = window)]
                 self,
-                move |_: Arrangement, handle: ClientHandle, edge: String| {
-                    match edge.parse() {
-                        Ok(edge) => window.request_move(handle, edge),
-                        Err(e) => log::error!("{e}"),
-                    }
+                move |_: Arrangement, placements: glib::BoxedAnyObject| {
+                    let placements = placements.borrow::<Vec<(ClientHandle, Placement)>>();
+                    window.request(FrontendRequest::UpdatePlacements(placements.clone()));
                 }
             ),
         );
+    }
+
+    /// The daemon has no event for changed monitors, so ask it to check when
+    /// they changed here and when the user gets back to the window.
+    fn setup_monitors(&self) {
+        self.connect_is_active_notify(|window| {
+            if window.is_active() {
+                window.request(FrontendRequest::RefreshMonitors);
+            }
+        });
+        let monitors = gtk::prelude::WidgetExt::display(self).monitors();
+        monitors.connect_items_changed(clone!(
+            #[weak(rename_to = window)]
+            self,
+            move |_, _, _, _| window.request(FrontendRequest::RefreshMonitors)
+        ));
     }
 
     fn setup_clients(&self) {
@@ -271,6 +285,20 @@ impl Window {
                             }
                         ),
                     );
+                    row.connect_closure(
+                        "request-all-monitors",
+                        false,
+                        closure_local!(
+                            #[strong]
+                            window,
+                            move |row: ClientRow, all: bool| {
+                                if let Some(client) = window.client_by_idx(row.index() as u32) {
+                                    let arrangement = window.imp().arrangement.get();
+                                    arrangement.set_all_monitors(client.handle(), all);
+                                }
+                            }
+                        ),
+                    );
                     row.upcast()
                 }
             ),
@@ -337,7 +365,10 @@ impl Window {
             .map(|client| arrangement::Device {
                 handle: client.handle(),
                 name: client.hostname().filter(|name| !name.is_empty()),
-                pos: client.position().parse().unwrap_or_default(),
+                placement: Placement {
+                    pos: client.position().parse().unwrap_or_default(),
+                    monitor: client.get_data().monitor,
+                },
                 active: client.active(),
             })
             .collect()
@@ -348,18 +379,28 @@ impl Window {
         self.imp()
             .arrangement_group
             .set_visible(!devices.is_empty());
+        let several = self.imp().arrangement.has_several_monitors();
+        for device in &devices {
+            if let Some(row) = self.row_for_handle(device.handle) {
+                let all = device.placement.monitor == MonitorChoice::Desktop;
+                row.set_all_monitors(all, several);
+            }
+        }
         self.imp().arrangement.set_devices(devices);
     }
 
-    /// Put a client on an edge, moving clients that are already there out of
+    pub(super) fn set_monitors(&self, monitors: Vec<Monitor>) {
+        self.imp().arrangement.set_monitors(monitors);
+        self.update_arrangement();
+    }
+
+    /// Put a client on a side, moving clients that are already there out of
     /// the way.
-    fn request_move(&self, handle: ClientHandle, edge: Position) {
-        match arrangement::plan_move(&self.devices(), handle, edge) {
-            Some(moves) if moves.is_empty() => {}
-            Some(moves) => self.request(FrontendRequest::UpdatePositions(moves)),
+    fn request_move(&self, handle: ClientHandle, pos: Position) {
+        if !self.imp().arrangement.move_to_side(handle, pos) {
             // More clients than edges: the daemon deactivates the client that
             // is at this edge.
-            None => self.request(FrontendRequest::UpdatePosition(handle, edge)),
+            self.request(FrontendRequest::UpdatePosition(handle, pos));
         }
     }
 
@@ -424,6 +465,9 @@ impl Window {
         row.set_hostname(client.hostname);
         row.set_port(client.port);
         row.set_position(client.pos);
+        if let Some(client_object) = self.client_object_for_handle(handle) {
+            client_object.set_monitor(client.monitor);
+        }
         let pin_changed = self
             .client_object_for_handle(handle)
             .is_some_and(|c| c.fingerprint() != client.fingerprint);

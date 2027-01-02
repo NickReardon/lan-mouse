@@ -15,6 +15,11 @@ port = 4242
 [[clients]]
 # position (left | right | top | bottom)
 position = "right"
+# optional monitor whose edge leads to the client (Windows only): "all" for the
+# outer edge of all monitors, or the id of a monitor, which is saved here when
+# the client is moved in the "Arrangement" section. If omitted, the primary
+# monitor is used, or the outermost one if that edge of it is not free.
+# monitor = "all"
 # hostname
 hostname = "iridium"
 # activate this client immediately when lan-mouse is started

@@ -5,7 +5,7 @@ use std::{
     rc::Rc,
 };
 
-use lan_mouse_ipc::{ClientConfig, ClientHandle, ClientState, Position};
+use lan_mouse_ipc::{ClientConfig, ClientHandle, ClientState, Placement};
 
 use crate::config::ConfigClient;
 
@@ -40,6 +40,7 @@ impl ClientManager {
             fix_ips: config_client.ips.into_iter().collect(),
             port: config_client.port,
             pos: config_client.pos,
+            monitor: config_client.monitor,
             cmd: config_client.enter_hook,
             leave_cmd: config_client.leave_hook,
             fingerprint: config_client.fingerprint,
@@ -116,17 +117,6 @@ impl ClientManager {
         })
     }
 
-    /// get the client at the given position
-    pub fn client_at(&self, pos: Position) -> Option<ClientHandle> {
-        self.clients.borrow().iter().find_map(|(k, (c, s))| {
-            if s.active && c.pos == pos {
-                Some(*k)
-            } else {
-                None
-            }
-        })
-    }
-
     pub(crate) fn get_hostname(&self, handle: ClientHandle) -> Option<String> {
         self.clients
             .borrow_mut()
@@ -134,9 +124,12 @@ impl ClientManager {
             .and_then(|(c, _)| c.hostname.clone())
     }
 
-    /// get the position of the corresponding client
-    pub(crate) fn get_pos(&self, handle: ClientHandle) -> Option<Position> {
-        self.clients.borrow().get(&handle).map(|(c, _)| c.pos)
+    /// get the placement of the corresponding client
+    pub(crate) fn get_placement(&self, handle: ClientHandle) -> Option<Placement> {
+        self.clients.borrow().get(&handle).map(|(c, _)| Placement {
+            pos: c.pos,
+            monitor: c.monitor.clone(),
+        })
     }
 
     /// remove a client from the list
@@ -222,28 +215,34 @@ impl ClientManager {
         };
     }
 
-    /// update the position of the client
-    /// returns true, if a change in capture position is required (pos changed & client is active)
-    pub(crate) fn set_pos(&self, handle: ClientHandle, pos: Position) -> bool {
+    /// update the placement of the client
+    /// returns true, if a change of the capture is required (placement changed & client is active)
+    pub(crate) fn set_placement(&self, handle: ClientHandle, placement: Placement) -> bool {
+        let Placement { pos, monitor } = placement;
         match self.clients.borrow_mut().get_mut(&handle) {
-            Some((c, s)) if c.pos != pos => {
-                log::info!("update pos {handle} {} -> {}", c.pos, pos);
+            Some((c, s)) if c.pos != pos || c.monitor != monitor => {
+                log::info!(
+                    "update position {handle} {} ({:?}) -> {pos} ({monitor:?})",
+                    c.pos,
+                    c.monitor
+                );
                 c.pos = pos;
+                c.monitor = monitor;
                 s.active
             }
             _ => false,
         }
     }
 
-    /// update the positions of several clients
-    /// returns the clients that require a change in capture position, each once
-    pub(crate) fn set_positions(
+    /// update the placements of several clients
+    /// returns the clients that require a change of the capture, each once
+    pub(crate) fn set_placements(
         &self,
-        positions: Vec<(ClientHandle, Position)>,
+        placements: Vec<(ClientHandle, Placement)>,
     ) -> Vec<ClientHandle> {
         let mut moved = vec![];
-        for (handle, pos) in positions {
-            if self.set_pos(handle, pos) && !moved.contains(&handle) {
+        for (handle, placement) in placements {
+            if self.set_placement(handle, placement) && !moved.contains(&handle) {
                 moved.push(handle);
             }
         }
@@ -391,10 +390,18 @@ impl ClientManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lan_mouse_ipc::{MonitorChoice, Position};
+
+    fn at(pos: Position) -> Placement {
+        Placement {
+            pos,
+            ..Default::default()
+        }
+    }
 
     fn client(manager: &ClientManager, pos: Position, active: bool) -> ClientHandle {
         let handle = manager.add_client();
-        manager.set_pos(handle, pos);
+        manager.set_placement(handle, at(pos));
         if active {
             manager.activate_client(handle);
         }
@@ -402,28 +409,41 @@ mod tests {
     }
 
     #[test]
-    fn set_positions_exchanges_active_clients() {
+    fn set_placements_exchanges_active_clients() {
         let manager = ClientManager::default();
         let a = client(&manager, Position::Left, true);
         let b = client(&manager, Position::Right, true);
-        let moved = manager.set_positions(vec![(b, Position::Left), (a, Position::Right)]);
+        let moved = manager.set_placements(vec![(b, at(Position::Left)), (a, at(Position::Right))]);
         assert_eq!(moved, [b, a]);
-        assert_eq!(manager.client_at(Position::Left), Some(b));
-        assert_eq!(manager.client_at(Position::Right), Some(a));
+        assert_eq!(manager.get_placement(a), Some(at(Position::Right)));
+        assert_eq!(manager.get_placement(b), Some(at(Position::Left)));
+        assert_eq!(manager.active_clients(), [a, b]);
     }
 
     #[test]
-    fn set_positions_only_reports_clients_that_need_a_new_capture() {
+    fn set_placements_only_reports_clients_that_need_a_new_capture() {
         let manager = ClientManager::default();
         let active = client(&manager, Position::Left, true);
         let inactive = client(&manager, Position::Right, false);
         let unknown = inactive + 1;
-        let moved = manager.set_positions(vec![
-            (inactive, Position::Top),
-            (unknown, Position::Bottom),
-            (active, Position::Left),
+        let moved = manager.set_placements(vec![
+            (inactive, at(Position::Top)),
+            (unknown, at(Position::Bottom)),
+            (active, at(Position::Left)),
         ]);
         assert!(moved.is_empty());
-        assert_eq!(manager.get_pos(inactive), Some(Position::Top));
+        assert_eq!(manager.get_placement(inactive), Some(at(Position::Top)));
+    }
+
+    #[test]
+    fn changing_only_the_monitor_needs_a_new_capture() {
+        let manager = ClientManager::default();
+        let handle = client(&manager, Position::Left, true);
+        let placement = Placement {
+            pos: Position::Left,
+            monitor: MonitorChoice::Desktop,
+        };
+        assert!(manager.set_placement(handle, placement.clone()));
+        assert!(!manager.set_placement(handle, placement));
     }
 }

@@ -7,12 +7,14 @@ use gtk::glib::subclass::Signal;
 use gtk::glib::{self, clone};
 use gtk::{gdk, prelude::*};
 
-use lan_mouse_ipc::{ClientHandle, Position};
+use lan_mouse_ipc::{ClientHandle, Monitor, MonitorChoice, Placement, Position};
 
-use super::layout::{self, Device, EDGES};
+use super::layout::{self, Area, Device, EDGES, Layout, Slot};
 
 /// Pointer travel below this is a click, not a drag.
 const DRAG_THRESHOLD: f64 = 6.0;
+/// Smaller tiles have no room for a second line.
+const MIN_STATUS_HEIGHT: f64 = 52.0;
 
 #[derive(Clone, Copy)]
 struct Drag {
@@ -24,8 +26,17 @@ struct Drag {
 }
 
 impl Drag {
-    fn target(&self) -> Option<Position> {
-        self.current.and_then(|(x, y)| layout::snap_edge(x, y))
+    fn area(&self) -> Option<Area> {
+        self.current.map(|(x, y)| Area {
+            x,
+            y,
+            width: layout::TILE_WIDTH,
+            height: layout::TILE_HEIGHT,
+        })
+    }
+
+    fn target(&self, layout: &Layout) -> Option<Slot> {
+        self.area().and_then(|area| layout.snap(area.center()))
     }
 }
 
@@ -40,6 +51,8 @@ impl Tile {
         let label = |class| {
             gtk::Label::builder()
                 .ellipsize(gtk::pango::EllipsizeMode::End)
+                // long names must not widen the tile
+                .max_width_chars(1)
                 .css_classes([class])
                 .build()
         };
@@ -58,7 +71,6 @@ impl Tile {
             .css_classes(["arrangement-tile"])
             .build();
         root.append(&content);
-        set_tile_size(&root);
         Self { root, name, status }
     }
 
@@ -71,6 +83,12 @@ impl Tile {
             ))]);
     }
 
+    fn set_area(&self, stage: &gtk::Fixed, area: Area) {
+        put(stage, &self.root, area);
+        self.status
+            .set_visible(area.height >= MIN_STATUS_HEIGHT && !self.status.text().is_empty());
+    }
+
     /// Highlight the sides that the cursor can cross.
     fn set_linked(&self, linked: impl Fn(Position) -> bool) {
         for edge in EDGES {
@@ -79,8 +97,10 @@ impl Tile {
     }
 }
 
-fn set_tile_size(widget: &impl IsA<gtk::Widget>) {
-    widget.set_size_request(layout::TILE_WIDTH as i32, layout::TILE_HEIGHT as i32);
+/// Move and resize a child of the stage.
+fn put(stage: &gtk::Fixed, widget: &impl IsA<gtk::Widget>, area: Area) {
+    widget.set_size_request(area.width as i32, area.height as i32);
+    stage.move_(widget, area.x, area.y);
 }
 
 fn set_class(widget: &impl IsA<gtk::Widget>, class: &str, enabled: bool) {
@@ -93,9 +113,11 @@ fn set_class(widget: &impl IsA<gtk::Widget>, class: &str, enabled: bool) {
 
 pub struct Arrangement {
     stage: gtk::Fixed,
-    this_device: Tile,
-    /// outlines of the edges, in the order of [`EDGES`]
-    slots: [gtk::Box; 4],
+    layout: RefCell<Layout>,
+    /// this device, in the order of [`Layout::monitor_areas`]
+    monitors: RefCell<Vec<Tile>>,
+    /// outlines of the free edges, in the order of [`Layout::slots`]
+    slots: RefCell<Vec<gtk::Box>>,
     unplaced_caption: gtk::Label,
     tiles: RefCell<HashMap<ClientHandle, Tile>>,
     devices: RefCell<Vec<Device>>,
@@ -106,14 +128,9 @@ impl Default for Arrangement {
     fn default() -> Self {
         Self {
             stage: gtk::Fixed::new(),
-            this_device: Tile::new(),
-            slots: EDGES.map(|_| {
-                let slot = gtk::Box::builder()
-                    .css_classes(["arrangement-slot"])
-                    .build();
-                set_tile_size(&slot);
-                slot
-            }),
+            layout: RefCell::new(Layout::new(vec![])),
+            monitors: Default::default(),
+            slots: Default::default(),
             unplaced_caption: gtk::Label::builder()
                 .css_classes(["caption", "dim-label"])
                 .build(),
@@ -141,24 +158,10 @@ impl ObjectImpl for Arrangement {
         self.stage.set_halign(gtk::Align::Center);
         self.stage.set_parent(&*self.obj());
 
-        for (slot, edge) in self.slots.iter().zip(EDGES) {
-            let (x, y) = layout::edge_origin(edge);
-            self.stage.put(slot, x, y);
-        }
-        let (x, y) = layout::center_origin();
-        self.stage.put(&self.this_device.root, x, y);
-        self.this_device.root.add_css_class("this-device");
-        let hostname = hostname::get()
-            .ok()
-            .and_then(|name| name.into_string().ok())
-            .unwrap_or_default();
-        self.this_device.set_text(&hostname, "This device");
-        let (x, y) = layout::caption_origin();
-        self.stage.put(&self.unplaced_caption, x, y);
-
+        self.stage.put(&self.unplaced_caption, 0.0, 0.0);
         self.setup_drag();
         self.setup_keys();
-        self.update();
+        self.show_layout();
     }
 
     fn dispose(&self) {
@@ -169,8 +172,8 @@ impl ObjectImpl for Arrangement {
         static SIGNALS: OnceLock<Vec<Signal>> = OnceLock::new();
         SIGNALS.get_or_init(|| {
             vec![
-                Signal::builder("request-move")
-                    .param_types([ClientHandle::static_type(), String::static_type()])
+                Signal::builder("request-placements")
+                    .param_types([glib::BoxedAnyObject::static_type()])
                     .build(),
             ]
         })
@@ -180,6 +183,64 @@ impl ObjectImpl for Arrangement {
 impl WidgetImpl for Arrangement {}
 
 impl Arrangement {
+    pub(super) fn has_several_monitors(&self) -> bool {
+        self.layout.borrow().monitors().len() > 1
+    }
+
+    pub(super) fn set_monitors(&self, monitors: Vec<Monitor>) {
+        if self.layout.borrow().monitors() == monitors {
+            return;
+        }
+        // the slots move away under the pointer
+        self.drag.set(None);
+        self.layout.replace(Layout::new(monitors));
+        self.show_layout();
+    }
+
+    /// Create the widgets for the monitors and slots.
+    fn show_layout(&self) {
+        let layout = self.layout.borrow();
+        for tile in self.monitors.take() {
+            self.stage.remove(&tile.root);
+        }
+        for slot in self.slots.take() {
+            self.stage.remove(&slot);
+        }
+        let hostname = hostname::get()
+            .ok()
+            .and_then(|name| name.into_string().ok())
+            .unwrap_or_default();
+        for (i, &area) in layout.monitor_areas().iter().enumerate() {
+            let tile = Tile::new();
+            tile.root.add_css_class("this-device");
+            match layout.monitors().get(i) {
+                Some(m) if !m.primary => {
+                    tile.set_text(&format!("{} x {}", m.width, m.height), "");
+                    tile.name.set_css_classes(&["caption"]);
+                }
+                _ => tile.set_text(&hostname, "This device"),
+            }
+            self.stage.put(&tile.root, area.x, area.y);
+            tile.set_area(&self.stage, area);
+            // clients are drawn above
+            tile.root.insert_after(&self.stage, gtk::Widget::NONE);
+            self.monitors.borrow_mut().push(tile);
+        }
+        for &(_, area) in layout.slots() {
+            let slot = gtk::Box::builder()
+                .css_classes(["arrangement-slot"])
+                .build();
+            self.stage.put(&slot, area.x, area.y);
+            put(&self.stage, &slot, area);
+            slot.insert_after(&self.stage, gtk::Widget::NONE);
+            self.slots.borrow_mut().push(slot);
+        }
+        let (x, y) = layout.caption_origin();
+        self.stage.move_(&self.unplaced_caption, x, y);
+        drop(layout);
+        self.update();
+    }
+
     pub(super) fn set_devices(&self, devices: Vec<Device>) {
         if *self.devices.borrow() == devices {
             return;
@@ -205,7 +266,7 @@ impl Arrangement {
                     tile.root.set_cursor_from_name(Some("grab"));
                     tile.root
                         .update_property(&[gtk::accessible::Property::Description(
-                            "Press an arrow key to move to that edge of this device",
+                            "Press an arrow key to move to that side of this device, again for the next monitor",
                         )]);
                     self.stage.put(&tile.root, 0.0, 0.0);
                     tile
@@ -218,14 +279,15 @@ impl Arrangement {
     /// Move and restyle all tiles. While a tile is dragged, the others are
     /// shown where they would end up if it was dropped now.
     fn update(&self) {
+        let layout = self.layout.borrow();
         let drag = self.drag.get().filter(|drag| drag.current.is_some());
         let mut devices = self.devices.borrow().clone();
-        let mut drop_edge = None;
+        let mut drop_slot = None;
         if let Some(drag) = drag {
-            if let Some(target) = drag.target() {
-                if let Some(moves) = layout::plan_move(&devices, drag.handle, target) {
+            if let Some(target) = drag.target(&layout) {
+                if let Some(moves) = layout.plan_move(&devices, drag.handle, target) {
                     layout::apply_moves(&mut devices, &moves);
-                    drop_edge = Some(target);
+                    drop_slot = Some(target);
                 }
             }
         }
@@ -236,52 +298,60 @@ impl Arrangement {
             let Some(tile) = tiles.get(&device.handle) else {
                 continue;
             };
-            let placed = layout::is_placed(&devices, device.handle);
-            let mut origin = if placed {
-                layout::edge_origin(device.pos)
-            } else {
+            let Placement { pos, monitor } = &device.placement;
+            let slot = layout.slot_area(layout.slot_of(&device.placement));
+            let slot = slot.filter(|_| layout.is_placed(&devices, device));
+            let placed = slot.is_some();
+            let mut area = slot.unwrap_or_else(|| {
                 unplaced += 1;
-                layout::unplaced_origin(unplaced - 1)
-            };
+                layout.unplaced_area(unplaced - 1)
+            });
             let dragged = drag.filter(|drag| drag.handle == device.handle);
-            if let Some(current) = dragged.and_then(|drag| drag.current) {
-                origin = current;
+            if let Some(current) = dragged.and_then(|drag| drag.area()) {
+                area = current;
             }
-            self.stage.move_(&tile.root, origin.0, origin.1);
 
+            let all_monitors = layout.monitors().len() > 1 && *monitor == MonitorChoice::Desktop;
             let status = match (placed, device.active) {
-                (true, true) => device.pos.to_string(),
-                (true, false) => format!("{}, off", device.pos),
-                (false, _) => "not placed".to_string(),
+                (true, true) if all_monitors => format!("{pos}, all"),
+                (true, true) => pos.to_string(),
+                (true, false) => format!("{pos}, off"),
+                // its monitor is gone and the edge standing in is taken
+                (false, true) => "edge in use".to_string(),
+                (false, false) => "not placed".to_string(),
             };
             tile.set_text(device.name.as_deref().unwrap_or("no hostname"), &status);
+            tile.set_area(&self.stage, area);
             // the dragged tile is not docked, its edge is highlighted instead
             tile.set_linked(|edge| {
-                placed && device.active && dragged.is_none() && edge == device.pos.opposite()
+                placed && device.active && dragged.is_none() && edge == pos.opposite()
             });
             set_class(&tile.root, "inactive", !device.active);
             set_class(&tile.root, "dragging", dragged.is_some());
         }
 
-        self.this_device
-            .set_linked(|edge| layout::occupant(&devices, edge).is_some_and(|d| d.active));
-        for (slot, edge) in self.slots.iter().zip(EDGES) {
-            set_class(slot, "drop-target", drop_edge == Some(edge));
-            let docked = layout::occupant(&devices, edge)
+        for (i, tile) in self.monitors.borrow().iter().enumerate() {
+            tile.set_linked(|edge| {
+                devices.iter().any(|d| {
+                    d.active && d.placement.pos == edge && layout.leads_to(i, &d.placement)
+                })
+            });
+        }
+        for (widget, &(slot, _)) in self.slots.borrow().iter().zip(layout.slots()) {
+            set_class(widget, "drop-target", drop_slot == Some(slot));
+            let docked = layout
+                .occupant(&devices, slot)
                 .is_some_and(|d| drag.is_none_or(|drag| drag.handle != d.handle));
-            slot.set_visible(!docked);
+            widget.set_visible(!docked);
         }
 
         self.unplaced_caption.set_visible(unplaced > 0);
-        let full = EDGES
-            .iter()
-            .all(|&edge| layout::occupant(&devices, edge).is_some());
-        self.unplaced_caption.set_text(if full {
-            "Not placed: all four edges are in use"
+        self.unplaced_caption.set_text(if layout.is_full(&devices) {
+            "Not placed: all edges are in use"
         } else {
             "Not placed: drag onto an edge"
         });
-        let mut height = layout::total_height(unplaced) as i32;
+        let mut height = layout.total_height(unplaced) as i32;
         if drag.is_some() {
             // keep the way back to the tiles that are not placed open
             height = height.max(self.stage.height());
@@ -386,8 +456,11 @@ impl Arrangement {
         let Some(drag) = self.drag.take() else {
             return;
         };
-        match drag.target() {
-            Some(target) => self.request_move(drag.handle, target),
+        let target = drag.target(&self.layout.borrow());
+        match target {
+            Some(target) => {
+                self.request_move(drag.handle, target);
+            }
             None => self.update(),
         }
     }
@@ -415,23 +488,59 @@ impl Arrangement {
         };
         // the pointer decides where a dragged tile goes
         if self.drag.get().is_none() {
-            self.request_move(handle, target);
+            let placement = self.placement(handle);
+            let next = placement.filter(|p| p.pos == target).map(|p| {
+                let layout = self.layout.borrow();
+                layout.next_slot_at_side(layout.slot_of(&p))
+            });
+            match next {
+                Some(next) => self.request_move(handle, next),
+                None => self.move_to_side(handle, target),
+            };
         }
         glib::Propagation::Stop
     }
 
-    /// Show the move right away and ask the window to apply it. The daemon's
-    /// answer replaces what is shown here.
-    fn request_move(&self, handle: ClientHandle, target: Position) {
-        let moves = layout::plan_move(&self.devices.borrow(), handle, target);
-        let changed = moves.is_some_and(|moves| {
-            layout::apply_moves(&mut self.devices.borrow_mut(), &moves);
-            !moves.is_empty()
-        });
+    fn placement(&self, handle: ClientHandle) -> Option<Placement> {
+        let devices = self.devices.borrow();
+        let device = devices.iter().find(|d| d.handle == handle);
+        device.map(|d| d.placement.clone())
+    }
+
+    pub(super) fn move_to_side(&self, handle: ClientHandle, pos: Position) -> bool {
+        let Some(placement) = self.placement(handle) else {
+            return false;
+        };
+        let target = self.layout.borrow().slot_at_side(&placement, pos);
+        self.request_move(handle, target)
+    }
+
+    pub(super) fn set_all_monitors(&self, handle: ClientHandle, all: bool) {
+        let layout = self.layout.borrow();
+        let moves = layout.plan_all_monitors(&self.devices.borrow(), handle, all);
+        drop(layout);
+        self.request_placements(moves);
+    }
+
+    /// Returns `false` if there is no room for clients that are already there.
+    fn request_move(&self, handle: ClientHandle, target: Slot) -> bool {
+        let layout = self.layout.borrow();
+        let moves = layout.plan_move(&self.devices.borrow(), handle, target);
+        drop(layout);
+        let possible = moves.is_some();
+        self.request_placements(moves.unwrap_or_default());
+        possible
+    }
+
+    /// Show the changes right away and ask the window to apply them. The
+    /// daemon's answer replaces what is shown here.
+    fn request_placements(&self, moves: Vec<(ClientHandle, Placement)>) {
+        layout::apply_moves(&mut self.devices.borrow_mut(), &moves);
         self.update();
-        if changed {
+        if !moves.is_empty() {
+            let moves = glib::BoxedAnyObject::new(moves);
             self.obj()
-                .emit_by_name::<()>("request-move", &[&handle, &target.to_string()]);
+                .emit_by_name::<()>("request-placements", &[&moves]);
         }
     }
 }

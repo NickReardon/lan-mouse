@@ -7,7 +7,7 @@ use std::{
 
 use futures::StreamExt;
 use input_capture::{
-    CaptureError, CaptureEvent, CaptureHandle, InputCapture, InputCaptureError, Position,
+    CaptureError, CaptureEvent, CaptureHandle, InputCapture, InputCaptureError, ScreenEdge,
     WindowIdentifier,
 };
 use input_event::{Event, KeyboardEvent, scancode};
@@ -63,9 +63,9 @@ pub(crate) enum CaptureType {
 enum CaptureRequest {
     /// capture must release the mouse
     Release,
-    ReleaseAt(Position, u16, tokio::sync::oneshot::Sender<bool>),
+    ReleaseAt(ScreenEdge, u16, tokio::sync::oneshot::Sender<bool>),
     /// add a capture client
-    Create(CaptureHandle, Position, CaptureType),
+    Create(CaptureHandle, ScreenEdge, CaptureType),
     /// destory a capture client
     Destroy(CaptureHandle),
     /// reenable input capture
@@ -123,13 +123,7 @@ impl Capture {
         }
     }
 
-    pub(crate) fn create(
-        &self,
-        handle: CaptureHandle,
-        pos: lan_mouse_ipc::Position,
-        capture_type: CaptureType,
-    ) {
-        let pos = to_capture_pos(pos);
+    pub(crate) fn create(&self, handle: CaptureHandle, pos: ScreenEdge, capture_type: CaptureType) {
         self.request_tx
             .send(CaptureRequest::Create(handle, pos, capture_type))
             .expect("channel closed");
@@ -147,7 +141,7 @@ impl Capture {
             .expect("channel closed");
     }
 
-    pub(crate) async fn release_at(&self, pos: Position, fraction: u16) -> bool {
+    pub(crate) async fn release_at(&self, pos: ScreenEdge, fraction: u16) -> bool {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.request_tx
             .send(CaptureRequest::ReleaseAt(pos, fraction, tx))
@@ -185,7 +179,7 @@ struct CaptureTask {
     active_client: Option<CaptureHandle>,
     backend: Option<input_capture::Backend>,
     cancellation_token: CancellationToken,
-    captures: Vec<(CaptureHandle, Position, CaptureType)>,
+    captures: Vec<(CaptureHandle, ScreenEdge, CaptureType)>,
     conn: LanMouseConnection,
     event_tx: Sender<ICaptureEvent>,
     release_bind: Rc<RefCell<Vec<scancode::Linux>>>,
@@ -193,7 +187,7 @@ struct CaptureTask {
     state: State,
     entry_fraction: Option<u16>,
     /// Most recent cursor placement for an incoming crossing.
-    last_entry: Option<(Position, u16, Instant)>,
+    last_entry: Option<(ScreenEdge, u16, Instant)>,
     window_identifier: Arc<Mutex<Option<WindowIdentifier>>>,
     notify_startup: Option<CancellationToken>,
 }
@@ -209,7 +203,7 @@ impl CaptureTask {
     async fn place_entry(
         &mut self,
         capture: &mut InputCapture,
-        pos: Position,
+        pos: ScreenEdge,
         fraction: u16,
     ) -> Result<bool, CaptureError> {
         if let Some((prev_pos, prev_fraction, at)) = self.last_entry {
@@ -232,7 +226,7 @@ impl CaptureTask {
         Ok(true)
     }
 
-    fn add_capture(&mut self, handle: CaptureHandle, pos: Position, capture_type: CaptureType) {
+    fn add_capture(&mut self, handle: CaptureHandle, pos: ScreenEdge, capture_type: CaptureType) {
         self.captures.push((handle, pos, capture_type));
     }
 
@@ -240,13 +234,13 @@ impl CaptureTask {
         self.captures.retain(|&(h, ..)| handle != h);
     }
 
-    fn is_default_capture_at(&self, pos: Position) -> bool {
+    fn is_default_capture_at(&self, pos: ScreenEdge) -> bool {
         self.captures
             .iter()
             .any(|&(_, p, t)| p == pos && t == CaptureType::Default)
     }
 
-    fn get_pos(&self, handle: CaptureHandle) -> Position {
+    fn get_pos(&self, handle: CaptureHandle) -> ScreenEdge {
         self.captures
             .iter()
             .find(|(h, ..)| *h == handle)
@@ -440,7 +434,7 @@ impl CaptureTask {
                 log::info!(
                     "edge-position handoff: client={handle} type={:?} leaving={edge} entering={} position={percent:.3}% from top/left ({:.3}% from bottom/right) fraction={fraction}",
                     self.get_type(handle),
-                    edge.opposite(),
+                    edge.pos.opposite(),
                     100.0 - percent
                 );
             }
@@ -468,7 +462,7 @@ impl CaptureTask {
             self.active_client.replace(handle);
         }
 
-        let opposite_pos = to_proto_pos(self.get_pos(handle).opposite());
+        let opposite_pos = to_proto_pos(self.get_pos(handle).pos.opposite());
 
         let event = match event {
             CaptureEvent::Begin | CaptureEvent::BeginAt(_) => {
@@ -576,7 +570,7 @@ enum State {
     Sending,
 }
 
-fn to_capture_pos(pos: lan_mouse_ipc::Position) -> input_capture::Position {
+pub(crate) fn to_capture_pos(pos: lan_mouse_ipc::Position) -> input_capture::Position {
     match pos {
         lan_mouse_ipc::Position::Left => input_capture::Position::Left,
         lan_mouse_ipc::Position::Right => input_capture::Position::Right,

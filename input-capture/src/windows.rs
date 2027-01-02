@@ -7,25 +7,30 @@ use std::pin::Pin;
 use std::task::ready;
 use tokio::sync::mpsc::{Receiver, channel};
 
-use super::{Capture, CaptureError, CaptureEvent, Position};
+use super::{Capture, CaptureError, CaptureEvent, ScreenEdge};
 
-mod display_util;
 mod event_thread;
 
+pub(crate) use event_thread::monitors;
+
 pub struct WindowsInputCapture {
-    event_rx: Receiver<(Position, CaptureEvent)>,
+    event_rx: Receiver<(ScreenEdge, CaptureEvent)>,
     event_thread: EventThread,
 }
 
 #[async_trait]
 impl Capture for WindowsInputCapture {
-    async fn create(&mut self, pos: Position) -> Result<(), CaptureError> {
-        self.event_thread.create(pos);
+    fn supports_monitors(&self) -> bool {
+        true
+    }
+
+    async fn create(&mut self, edge: ScreenEdge) -> Result<(), CaptureError> {
+        self.event_thread.create(edge);
         Ok(())
     }
 
-    async fn destroy(&mut self, pos: Position) -> Result<(), CaptureError> {
-        self.event_thread.destroy(pos);
+    async fn destroy(&mut self, edge: ScreenEdge) -> Result<(), CaptureError> {
+        self.event_thread.destroy(edge);
         Ok(())
     }
 
@@ -34,9 +39,9 @@ impl Capture for WindowsInputCapture {
         Ok(())
     }
 
-    async fn release_at(&mut self, pos: Position, fraction: u16) -> Result<(), CaptureError> {
+    async fn release_at(&mut self, edge: ScreenEdge, fraction: u16) -> Result<(), CaptureError> {
         self.event_thread
-            .release_at(pos, fraction)
+            .release_at(edge, fraction)
             .await
             .map_err(|_| CaptureError::ActivationClosed)?
     }
@@ -58,7 +63,7 @@ impl WindowsInputCapture {
 }
 
 impl Stream for WindowsInputCapture {
-    type Item = Result<(Position, CaptureEvent), CaptureError>;
+    type Item = Result<(ScreenEdge, CaptureEvent), CaptureError>;
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         match ready!(self.event_rx.poll_recv(cx)) {
             None => Poll::Ready(None),

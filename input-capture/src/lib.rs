@@ -10,7 +10,11 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use futures_core::Stream;
 
-use input_event::{Event, KeyboardEvent, scancode};
+use input_event::{
+    Event, KeyboardEvent,
+    edge::{Attachment, Monitor, MonitorId, Rect},
+    scancode,
+};
 
 pub use error::{CaptureCreationError, CaptureError, InputCaptureError};
 
@@ -95,6 +99,66 @@ impl Display for Position {
     }
 }
 
+/// An edge of the screen that can lead to a client.
+#[derive(Debug, Clone, Copy, Eq, Hash, PartialEq)]
+pub struct ScreenEdge {
+    pub pos: Position,
+    /// ignored by backends without [`Capture::supports_monitors`]
+    pub attachment: Attachment,
+}
+
+impl From<Position> for ScreenEdge {
+    /// the edge of the whole desktop
+    fn from(pos: Position) -> Self {
+        Self {
+            pos,
+            attachment: Attachment::Desktop,
+        }
+    }
+}
+
+impl Display for ScreenEdge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.pos)
+    }
+}
+
+/// A connected monitor, in the coordinates of the capture backend.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MonitorInfo {
+    /// identifies the monitor across restarts
+    pub name: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub primary: bool,
+}
+
+impl MonitorInfo {
+    pub fn geometry(&self) -> Monitor {
+        Monitor {
+            id: MonitorId::new(&self.name),
+            rect: Rect {
+                left: f64::from(self.x),
+                top: f64::from(self.y),
+                right: f64::from(self.x + self.width),
+                bottom: f64::from(self.y + self.height),
+            },
+            primary: self.primary,
+        }
+    }
+}
+
+/// The monitors that clients can be attached to. Empty on platforms where only
+/// the edges of the whole desktop are supported.
+pub fn monitors() -> Vec<MonitorInfo> {
+    #[cfg(windows)]
+    return windows::monitors();
+    #[cfg(not(windows))]
+    vec![]
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Backend {
     #[cfg(libei)]
@@ -133,14 +197,14 @@ pub struct InputCapture {
     capture: Box<dyn Capture>,
     /// keys pressed by active capture
     pressed_keys: HashSet<scancode::Linux>,
-    /// map from position to ids
-    position_map: HashMap<Position, Vec<CaptureHandle>>,
-    /// map from id to position
-    id_map: HashMap<CaptureHandle, Position>,
+    /// map from edge to ids
+    position_map: HashMap<ScreenEdge, Vec<CaptureHandle>>,
+    /// map from id to edge
+    id_map: HashMap<CaptureHandle, ScreenEdge>,
     /// pending events
     pending: VecDeque<(CaptureHandle, CaptureEvent)>,
     /// currently active capture (if any)
-    active: Option<Position>,
+    active: Option<ScreenEdge>,
 }
 
 /// identifies the window that portal dialogs are attached to
@@ -154,8 +218,13 @@ pub enum WindowIdentifier {}
 
 impl InputCapture {
     /// create a new client with the given id
-    pub async fn create(&mut self, id: CaptureHandle, pos: Position) -> Result<(), CaptureError> {
+    pub async fn create(
+        &mut self,
+        id: CaptureHandle,
+        edge: ScreenEdge,
+    ) -> Result<(), CaptureError> {
         assert!(!self.id_map.contains_key(&id));
+        let pos = self.supported_edge(edge);
 
         self.id_map.insert(id, pos);
 
@@ -168,7 +237,17 @@ impl InputCapture {
         }
     }
 
-    pub fn active_pos(&self) -> Option<Position> {
+    /// Backends that do not know the monitors only see edges of the desktop, so
+    /// that captures on the same side share one there.
+    fn supported_edge(&self, edge: ScreenEdge) -> ScreenEdge {
+        if self.capture.supports_monitors() {
+            edge
+        } else {
+            edge.pos.into()
+        }
+    }
+
+    pub fn active_pos(&self) -> Option<ScreenEdge> {
         self.active
     }
 
@@ -201,10 +280,15 @@ impl InputCapture {
     }
 
     /// Release at the relative coordinate on the given local edge.
-    pub async fn release_at(&mut self, pos: Position, fraction: u16) -> Result<(), CaptureError> {
+    pub async fn release_at(
+        &mut self,
+        edge: ScreenEdge,
+        fraction: u16,
+    ) -> Result<(), CaptureError> {
         self.active.take();
         self.pressed_keys.clear();
-        self.capture.release_at(pos, fraction).await
+        let edge = self.supported_edge(edge);
+        self.capture.release_at(edge, fraction).await
     }
 
     /// Drain and return every key the capture has forwarded as
@@ -329,17 +413,23 @@ impl Stream for InputCapture {
 // Fixed in async-trait 0.1.92. Remove this allow with the dependency refresh in #35.
 #[allow(clippy::double_must_use)]
 #[async_trait]
-trait Capture: Stream<Item = Result<(Position, CaptureEvent), CaptureError>> + Unpin {
+trait Capture: Stream<Item = Result<(ScreenEdge, CaptureEvent), CaptureError>> + Unpin {
+    /// Whether edges of a single monitor are supported. If not, every edge is
+    /// that of the whole desktop.
+    fn supports_monitors(&self) -> bool {
+        false
+    }
+
     /// create a new client with the given id
-    async fn create(&mut self, pos: Position) -> Result<(), CaptureError>;
+    async fn create(&mut self, edge: ScreenEdge) -> Result<(), CaptureError>;
 
     /// destroy the client with the given id, if it exists
-    async fn destroy(&mut self, pos: Position) -> Result<(), CaptureError>;
+    async fn destroy(&mut self, edge: ScreenEdge) -> Result<(), CaptureError>;
 
     /// release mouse
     async fn release(&mut self) -> Result<(), CaptureError>;
 
-    async fn release_at(&mut self, pos: Position, fraction: u16) -> Result<(), CaptureError>;
+    async fn release_at(&mut self, edge: ScreenEdge, fraction: u16) -> Result<(), CaptureError>;
 
     /// destroy the input capture
     async fn terminate(&mut self) -> Result<(), CaptureError>;
@@ -412,10 +502,10 @@ mod tests {
         time::timeout,
     };
 
-    struct TestCapture(mpsc::Receiver<(Position, CaptureEvent)>);
+    struct TestCapture(mpsc::Receiver<(ScreenEdge, CaptureEvent)>);
 
     impl Stream for TestCapture {
-        type Item = Result<(Position, CaptureEvent), CaptureError>;
+        type Item = Result<(ScreenEdge, CaptureEvent), CaptureError>;
 
         fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
             self.0.poll_recv(cx).map(|e| e.map(Ok))
@@ -424,16 +514,16 @@ mod tests {
 
     #[async_trait]
     impl Capture for TestCapture {
-        async fn create(&mut self, _: Position) -> Result<(), CaptureError> {
+        async fn create(&mut self, _: ScreenEdge) -> Result<(), CaptureError> {
             Ok(())
         }
-        async fn destroy(&mut self, _: Position) -> Result<(), CaptureError> {
+        async fn destroy(&mut self, _: ScreenEdge) -> Result<(), CaptureError> {
             Ok(())
         }
         async fn release(&mut self) -> Result<(), CaptureError> {
             Ok(())
         }
-        async fn release_at(&mut self, _: Position, _: u16) -> Result<(), CaptureError> {
+        async fn release_at(&mut self, _: ScreenEdge, _: u16) -> Result<(), CaptureError> {
             Ok(())
         }
         async fn terminate(&mut self) -> Result<(), CaptureError> {
@@ -447,7 +537,7 @@ mod tests {
             .await
             .unwrap();
         for id in 1..=3 {
-            capture.create(id, Position::Left).await.unwrap();
+            capture.create(id, Position::Left.into()).await.unwrap();
         }
         assert_eq!(
             capture.next().await.unwrap().unwrap(),
@@ -472,19 +562,19 @@ mod tests {
             pending: Default::default(),
             active: None,
         };
-        capture.create(1, Position::Left).await.unwrap();
-        capture.create(2, Position::Right).await.unwrap();
+        capture.create(1, Position::Left.into()).await.unwrap();
+        capture.create(2, Position::Right.into()).await.unwrap();
         capture.destroy(1).await.unwrap();
 
         // still queued by the backend when the capture was destroyed
-        tx.send((Position::Left, CaptureEvent::Begin))
+        tx.send((Position::Left.into(), CaptureEvent::Begin))
             .await
             .unwrap();
         let test = async {
             // in its own task, so that only the stream can wake it
             let next = spawn_local(async move { capture.next().await });
             tokio::time::sleep(Duration::from_millis(20)).await;
-            tx.send((Position::Right, CaptureEvent::Begin))
+            tx.send((Position::Right.into(), CaptureEvent::Begin))
                 .await
                 .unwrap();
             let event = timeout(Duration::from_secs(1), next).await;

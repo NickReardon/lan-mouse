@@ -180,6 +180,11 @@ impl ClientRow {
         self.imp().set_pos(pos);
     }
 
+    /// `available` if there is more than one monitor to choose from
+    pub fn set_all_monitors(&self, all: bool, available: bool) {
+        self.imp().set_all_monitors(all, available);
+    }
+
     pub fn set_fingerprint(&self, fingerprint: Option<String>) {
         self.imp().set_fingerprint(fingerprint);
     }

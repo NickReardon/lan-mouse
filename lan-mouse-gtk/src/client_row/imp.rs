@@ -25,6 +25,10 @@ pub struct ClientRow {
     #[template_child]
     pub position: TemplateChild<ComboRow>,
     #[template_child]
+    pub all_monitors_row: TemplateChild<ActionRow>,
+    #[template_child]
+    pub all_monitors_switch: TemplateChild<gtk::Switch>,
+    #[template_child]
     pub delete_row: TemplateChild<ActionRow>,
     #[template_child]
     pub delete_button: TemplateChild<gtk::Button>,
@@ -38,6 +42,7 @@ pub struct ClientRow {
     hostname_change_handler: RefCell<Option<SignalHandlerId>>,
     port_change_handler: RefCell<Option<SignalHandlerId>>,
     position_change_handler: RefCell<Option<SignalHandlerId>>,
+    all_monitors_handler: RefCell<Option<SignalHandlerId>>,
     set_state_handler: RefCell<Option<SignalHandlerId>>,
     pub client_object: RefCell<Option<ClientObject>>,
 }
@@ -103,6 +108,15 @@ impl ObjectImpl for ClientRow {
             }
         ));
         self.position_change_handler.replace(Some(handler));
+        let handler = self.all_monitors_switch.connect_active_notify(clone!(
+            #[weak(rename_to = row)]
+            self,
+            move |switch| {
+                row.obj()
+                    .emit_by_name::<()>("request-all-monitors", &[&switch.is_active()]);
+            }
+        ));
+        self.all_monitors_handler.replace(Some(handler));
         let handler = self.enable_switch.connect_state_set(clone!(
             #[weak(rename_to = row)]
             self,
@@ -134,6 +148,9 @@ impl ObjectImpl for ClientRow {
                     .build(),
                 Signal::builder("request-position-change")
                     .param_types([u32::static_type()])
+                    .build(),
+                Signal::builder("request-all-monitors")
+                    .param_types([bool::static_type()])
                     .build(),
             ]
         })
@@ -213,6 +230,15 @@ impl ClientRow {
             .expect("client object")
             .set_position(pos.to_string());
         self.position.unblock_signal(handler);
+    }
+
+    pub(super) fn set_all_monitors(&self, all: bool, available: bool) {
+        let handler = self.all_monitors_handler.borrow();
+        let handler = handler.as_ref().expect("signal handler");
+        self.all_monitors_switch.block_signal(handler);
+        self.all_monitors_switch.set_active(all);
+        self.all_monitors_switch.unblock_signal(handler);
+        self.all_monitors_row.set_visible(available);
     }
 
     pub(super) fn set_active(&self, active: bool) {
