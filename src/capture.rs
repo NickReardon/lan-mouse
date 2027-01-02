@@ -198,23 +198,32 @@ const DUPLICATE_ENTRY_WINDOW: Duration = Duration::from_millis(100);
 
 impl CaptureTask {
     /// Place the cursor for an incoming crossing, skipping a repeat of the
-    /// placement that was just made for the same crossing.
+    /// placement that was just made for the same crossing. Returns whether the
+    /// cursor is in place.
     async fn place_entry(
         &mut self,
         capture: &mut InputCapture,
         pos: ScreenEdge,
         fraction: u16,
-    ) -> Result<(), CaptureError> {
+    ) -> Result<bool, CaptureError> {
         if let Some((prev_pos, prev_fraction, at)) = self.last_entry {
             if prev_pos == pos && prev_fraction == fraction && at.elapsed() < DUPLICATE_ENTRY_WINDOW
             {
                 log::debug!("edge-position entry: skipping duplicate placement on {pos} edge");
-                return Ok(());
+                return Ok(true);
             }
         }
-        capture.release_at(pos, fraction).await?;
+        match capture.release_at(pos, fraction).await {
+            // The system can refuse to place the cursor, e.g. on the Windows
+            // lock screen. The capture itself still works.
+            Err(CaptureError::Io(e)) => {
+                log::warn!("could not place the cursor: {e}");
+                return Ok(false);
+            }
+            result => result?,
+        }
         self.last_entry = Some((pos, fraction, Instant::now()));
-        Ok(())
+        Ok(true)
     }
 
     fn add_capture(&mut self, handle: CaptureHandle, pos: ScreenEdge, capture_type: CaptureType) {
@@ -367,14 +376,9 @@ impl CaptureTask {
                     CaptureRequest::Release => self.release_capture(capture).await?,
                     CaptureRequest::ReleaseAt(pos, fraction, done) => {
                         self.release_capture(capture).await?;
-                        let result = self.place_entry(capture, pos, fraction).await;
-                        let _ = done.send(result.is_ok());
-                        match result {
-                            // The system can refuse to place the cursor, e.g. on the
-                            // Windows lock screen. The capture itself still works.
-                            Err(CaptureError::Io(e)) => log::warn!("could not place the cursor: {e}"),
-                            result => result?,
-                        }
+                        let placed = self.place_entry(capture, pos, fraction).await;
+                        let _ = done.send(matches!(placed, Ok(true)));
+                        placed?;
                     }
                     CaptureRequest::Create(h, p, t) => {
                         self.add_capture(h, p, t);
