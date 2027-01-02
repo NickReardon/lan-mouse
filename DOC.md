@@ -183,9 +183,27 @@ segment of the destination's outer edge. Exact corner positions are inset too.
 - Peers only exchange the side, not the monitor. A peer that enters is placed at
   the monitor of the client for the same device, or else at the automatic choice.
 
+### Syncing the opposite side
+
+- `ClientConfig::pos_changed` notes when the user last moved a client to another
+  side, saved as `position_changed`. It is always later than the previous change,
+  so that a clock that is behind can not make a new change lose.
+- While connected, both ends send `Placed` about twice a second: the side of the
+  receiver and the time of the change. The receiver takes the opposite side if
+  the change is later than its own. Repeating makes up for lost datagrams.
+- Moving a client connects to it in the background, if it is active.
+- Nothing is sent until a position is changed, so existing layouts that are not
+  opposite stay as they are until then.
+- A device is identified by its certificate. If several clients share one, the
+  device is reached from several sides and is not synced.
+- The client being controlled is not moved until the cursor has left it.
+- A client that has to make room for a synced one takes its place without telling
+  its device. Passing that on could go in circles between three devices.
+- The connect side only sends `Placed` after a `Hello`, see `ProtoEvent`.
+
 ### Wire format
 
-The input protocol crate is version 0.4.0. Enter and Leave retain their original
+The input protocol crate is version 0.5.0. Enter and Leave retain their original
 wire prefix and optionally append a presence byte (1) and a network-order u16
 coordinate. Receive buffers are zeroed before each datagram so old packets have
 no coordinate. Legacy peers ignore the extra bytes and retain their previous

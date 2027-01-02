@@ -1,3 +1,4 @@
+use crate::client::ClientManager;
 use crate::config::local_commit;
 use crate::listen::{LanMouseListener, ListenEvent, ListenerCreationError};
 use futures::StreamExt;
@@ -72,6 +73,12 @@ pub(crate) enum EmulationEvent {
         addr: SocketAddr,
         commit: [u8; 8],
     },
+    /// the peer told where this device is relative to it
+    Placed {
+        fingerprint: String,
+        pos: Position,
+        changed: u64,
+    },
 }
 
 enum EmulationRequest {
@@ -86,6 +93,7 @@ impl Emulation {
     pub(crate) fn new(
         backend: Option<input_emulation::Backend>,
         listener: LanMouseListener,
+        client_manager: ClientManager,
         window_id: Arc<Mutex<Option<WindowIdentifier>>>,
         notify_startup: Option<CancellationToken>,
     ) -> Self {
@@ -94,6 +102,7 @@ impl Emulation {
         let (event_tx, event_rx) = channel();
         let emulation_task = ListenTask {
             listener,
+            client_manager,
             emulation_proxy,
             request_rx,
             event_tx,
@@ -148,6 +157,7 @@ impl Emulation {
 
 struct ListenTask {
     listener: LanMouseListener,
+    client_manager: ClientManager,
     emulation_proxy: EmulationProxy,
     request_rx: Receiver<EmulationRequest>,
     event_tx: Sender<EmulationEvent>,
@@ -243,7 +253,20 @@ impl ListenTask {
                                 }
                                 self.emulation_proxy.consume(event, handle);
                             }
-                            ProtoEvent::Ping => self.listener.reply(addr, ProtoEvent::Pong(self.emulation_proxy.emulation_active.get())).await,
+                            ProtoEvent::Ping => {
+                                self.listener.reply(addr, ProtoEvent::Pong(self.emulation_proxy.emulation_active.get())).await;
+                                let fingerprint = self.listener.get_certificate_fingerprint(addr).await;
+                                let placed = fingerprint.and_then(|fp| self.client_manager.placed_event(&fp));
+                                if let Some(placed) = placed {
+                                    // old peers skip this, see `Hello` below
+                                    self.listener.reply(addr, placed).await;
+                                }
+                            }
+                            ProtoEvent::Placed { pos, changed } => {
+                                if let Some(fingerprint) = self.listener.get_certificate_fingerprint(addr).await {
+                                    self.event_tx.send(EmulationEvent::Placed { fingerprint, pos, changed }).expect("channel closed");
+                                }
+                            }
                             // Peer's version handshake reply (or proactive Hello
                             // from an older main build). We already sent our own
                             // Hello on Accept, so record the peer's commit without
@@ -550,7 +573,7 @@ impl EmulationTask {
     }
 }
 
-fn to_ipc_pos(pos: Position) -> lan_mouse_ipc::Position {
+pub(crate) fn to_ipc_pos(pos: Position) -> lan_mouse_ipc::Position {
     match pos {
         Position::Left => lan_mouse_ipc::Position::Left,
         Position::Right => lan_mouse_ipc::Position::Right,

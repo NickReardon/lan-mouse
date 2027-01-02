@@ -93,9 +93,9 @@ struct PeerConn {
     fingerprint: String,
 }
 
-/// Peer identity outcomes of outgoing connections, reported to the service.
+/// What outgoing connections report to the service.
 #[derive(Debug)]
-pub(crate) enum PeerIdentityEvent {
+pub(crate) enum PeerEvent {
     /// the client had no pin and now pins the certificate it connected with
     Pinned(ClientHandle),
     /// the peer's certificate does not match the client's pin
@@ -104,6 +104,21 @@ pub(crate) enum PeerIdentityEvent {
         expected: String,
         received: String,
     },
+    /// the peer told where this device is relative to it
+    Placed {
+        handle: ClientHandle,
+        pos: lan_mouse_proto::Position,
+        changed: u64,
+    },
+}
+
+/// Where a connection reports to.
+#[derive(Clone)]
+struct ReportTx {
+    /// events for the capture
+    recv: Sender<(ClientHandle, ProtoEvent)>,
+    /// events for the service
+    peer: Sender<PeerEvent>,
 }
 
 async fn connect(
@@ -219,7 +234,7 @@ pub(crate) struct LanMouseConnection {
     connecting: Rc<Mutex<HashSet<ClientHandle>>>,
     recv_rx: Receiver<(ClientHandle, ProtoEvent)>,
     recv_tx: Sender<(ClientHandle, ProtoEvent)>,
-    identity_tx: Sender<PeerIdentityEvent>,
+    peer_tx: Sender<PeerEvent>,
     ping_response: Rc<RefCell<HashSet<ConnectionKey>>>,
 }
 
@@ -227,7 +242,7 @@ impl LanMouseConnection {
     pub(crate) fn new(
         cert: Certificate,
         client_manager: ClientManager,
-        identity_tx: Sender<PeerIdentityEvent>,
+        peer_tx: Sender<PeerEvent>,
     ) -> Self {
         let (recv_tx, recv_rx) = channel();
         Self {
@@ -237,7 +252,7 @@ impl LanMouseConnection {
             connecting: Default::default(),
             recv_rx,
             recv_tx,
-            identity_tx,
+            peer_tx,
             ping_response: Default::default(),
         }
     }
@@ -300,17 +315,20 @@ impl LanMouseConnection {
                 handle,
                 self.conns.clone(),
                 self.connecting.clone(),
-                self.recv_tx.clone(),
+                ReportTx {
+                    recv: self.recv_tx.clone(),
+                    peer: self.peer_tx.clone(),
+                },
                 self.ping_response.clone(),
             );
-            let identity_tx = self.identity_tx.clone();
+            let peer_tx = self.peer_tx.clone();
             spawn_local(async move {
                 let event = match connect.await {
-                    Ok(true) => Some(PeerIdentityEvent::Pinned(handle)),
+                    Ok(true) => Some(PeerEvent::Pinned(handle)),
                     Err(LanMouseConnectionError::PeerIdentity(PeerIdentityError::Mismatch {
                         expected,
                         received,
-                    })) => Some(PeerIdentityEvent::Rejected {
+                    })) => Some(PeerEvent::Rejected {
                         handle,
                         expected,
                         received,
@@ -318,7 +336,7 @@ impl LanMouseConnection {
                     Ok(false) | Err(_) => None,
                 };
                 if let Some(event) = event {
-                    if identity_tx.send(event).is_err() {
+                    if peer_tx.send(event).is_err() {
                         log::debug!("service gone, dropping peer identity event");
                     }
                 }
@@ -359,7 +377,7 @@ async fn connect_to_handle(
     handle: ClientHandle,
     conns: Conns,
     connecting: Rc<Mutex<HashSet<ClientHandle>>>,
-    tx: Sender<(ClientHandle, ProtoEvent)>,
+    tx: ReportTx,
     ping_response: Rc<RefCell<HashSet<ConnectionKey>>>,
 ) -> Result<bool, LanMouseConnectionError> {
     log::info!("client {handle} connecting ...");
@@ -455,6 +473,13 @@ async fn ping_pong(
             }
             log::trace!("PING >->->->->- {addr}");
 
+            if let Some(event) = client_manager.placed_event_for(handle) {
+                let (buf, len): ([u8; MAX_EVENT_SIZE], usize) = event.into();
+                if let Err(e) = conn.send(&buf[..len]).await {
+                    log::debug!("could not tell {addr} its position: {e}");
+                }
+            }
+
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
 
@@ -484,7 +509,7 @@ async fn receive_loop(
     addr: SocketAddr,
     conn: Arc<dyn Conn + Send + Sync>,
     conns: Conns,
-    tx: Sender<(ClientHandle, ProtoEvent)>,
+    tx: ReportTx,
     ping_response: Rc<RefCell<HashSet<ConnectionKey>>>,
 ) {
     let mut sent_hello = false;
@@ -511,7 +536,17 @@ async fn receive_loop(
                             }
                         }
                     }
-                    event => tx.send((handle, event)).expect("channel closed"),
+                    ProtoEvent::Placed { pos, changed } => {
+                        let event = PeerEvent::Placed {
+                            handle,
+                            pos,
+                            changed,
+                        };
+                        if tx.peer.send(event).is_err() {
+                            log::debug!("service gone, dropping position of {addr}");
+                        }
+                    }
+                    event => tx.recv.send((handle, event)).expect("channel closed"),
                 }
             }
             // Skip undecodable datagrams without dropping the
@@ -643,10 +678,9 @@ mod tests {
                 let handle = client_manager.add_client();
                 client_manager.set_fix_ips(handle, vec![addr.ip()]);
                 client_manager.set_port(handle, addr.port());
-                let (identity_tx, mut identity_rx) = channel();
-                let conn =
-                    LanMouseConnection::new(certificate(), client_manager.clone(), identity_tx);
-                let next_event = async |rx: &mut Receiver<PeerIdentityEvent>| {
+                let (peer_tx, mut identity_rx) = channel();
+                let conn = LanMouseConnection::new(certificate(), client_manager.clone(), peer_tx);
+                let next_event = async |rx: &mut Receiver<PeerEvent>| {
                     tokio::time::timeout(Duration::from_secs(5), rx.recv())
                         .await
                         .expect("identity event")
@@ -656,7 +690,7 @@ mod tests {
                 // first contact pins the peer's certificate
                 assert!(conn.send(ProtoEvent::Ping, handle).await.is_err());
                 let event = next_event(&mut identity_rx).await;
-                assert!(matches!(event, PeerIdentityEvent::Pinned(h) if h == handle));
+                assert!(matches!(event, PeerEvent::Pinned(h) if h == handle));
                 let server_fingerprint = crypto::certificate_fingerprint(&server);
                 assert_eq!(
                     client_manager
@@ -671,7 +705,7 @@ mod tests {
                 let other = crypto::certificate_fingerprint(&certificate());
                 client_manager.set_fingerprint(handle, Some(other.clone()));
                 assert!(conn.send(ProtoEvent::Ping, handle).await.is_err());
-                let PeerIdentityEvent::Rejected {
+                let PeerEvent::Rejected {
                     handle: h,
                     expected,
                     received,

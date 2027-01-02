@@ -2,10 +2,10 @@ use crate::{
     capture::{Capture, CaptureType, ICaptureEvent, to_capture_pos},
     client::ClientManager,
     config::{Config, ConfigClient},
-    connect::{LanMouseConnection, PeerIdentityEvent},
+    connect::{LanMouseConnection, PeerEvent},
     crypto,
     dns::{DnsEvent, DnsResolver},
-    emulation::{Emulation, EmulationEvent},
+    emulation::{Emulation, EmulationEvent, to_ipc_pos},
     listen::{LanMouseListener, ListenerCreationError},
 };
 use futures::StreamExt;
@@ -22,7 +22,7 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex, RwLock},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use thiserror::Error;
 use tokio::{process::Command, signal, sync::Notify};
@@ -75,8 +75,8 @@ pub struct Service {
     incoming_conn_info: HashMap<ClientHandle, Incoming>,
     next_trigger_handle: u64,
     shutdown_requested: bool,
-    /// peer identity outcomes of outgoing connections
-    identity_rx: Receiver<PeerIdentityEvent>,
+    /// what outgoing connections report
+    peer_rx: Receiver<PeerEvent>,
     /// last reported identity rejection per client, to avoid repeating
     /// the same report on every reconnect attempt
     last_rejection: HashMap<ClientHandle, (String, Instant)>,
@@ -86,6 +86,8 @@ pub struct Service {
     /// a token instead of `Notify` so the signal is not lost if it arrives early
     notify_window_id: Option<CancellationToken>,
     hooks: HookCommands,
+    /// the client that is being controlled
+    entered: Option<ClientHandle>,
 }
 
 /// Minimum interval between repeated reports of the same rejected peer.
@@ -103,6 +105,14 @@ struct Incoming {
 /// how long to wait for the frontend to report its window identifier
 /// before starting input capture / emulation without one
 const WINDOW_ID_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// largest integer that fits into the config file
+const MAX_CHANGE: u64 = i64::MAX as u64;
+
+/// Later than the previous change even if the clock is behind that of the peer.
+fn next_change(previous: u64, now: u64) -> u64 {
+    now.max(previous.saturating_add(1)).min(MAX_CHANGE)
+}
 
 fn connected_monitors() -> Vec<Monitor> {
     input_capture::monitors()
@@ -201,8 +211,8 @@ impl Service {
         // listener + connection
         let listener =
             LanMouseListener::new(config.port(), cert.clone(), authorized_keys.clone()).await?;
-        let (identity_tx, identity_rx) = channel();
-        let conn = LanMouseConnection::new(cert.clone(), client_manager.clone(), identity_tx);
+        let (peer_tx, peer_rx) = channel();
+        let conn = LanMouseConnection::new(cert.clone(), client_manager.clone(), peer_tx);
 
         // input capture + emulation
         let capture_backend = config.capture_backend().map(|b| b.into());
@@ -232,6 +242,7 @@ impl Service {
         let emulation = Emulation::new(
             emulation_backend,
             listener,
+            client_manager.clone(),
             Arc::clone(&emulation_window_id),
             notify_window_id.clone(),
         );
@@ -259,12 +270,13 @@ impl Service {
             incoming_conns: Default::default(),
             next_trigger_handle: 0,
             shutdown_requested: false,
-            identity_rx,
+            peer_rx,
             last_rejection: Default::default(),
             capture_window_id,
             emulation_window_id,
             notify_window_id,
             hooks: HookCommands::default(),
+            entered: None,
         };
         Ok(service)
     }
@@ -295,7 +307,7 @@ impl Service {
                 event = self.emulation.event() => self.handle_emulation_event(event).await,
                 event = self.capture.event() => self.handle_capture_event(event),
                 event = self.resolver.event() => self.handle_resolver_event(event),
-                event = self.identity_rx.recv() => self.handle_identity_event(event.expect("channel closed")),
+                event = self.peer_rx.recv() => self.handle_peer_event(event.expect("channel closed")),
                 _ = self.config.changed() => self.handle_config_change(),
                 r = signal::ctrl_c() => break r.expect("failed to wait for CTRL+C"),
                 _ = close_requested.cancelled() => {
@@ -377,10 +389,13 @@ impl Service {
                 self.save_config();
             }
             FrontendRequest::UpdatePosition(handle, pos) => {
+                self.mark_moved(&[(handle, pos)]);
                 self.update_pos(handle, pos);
                 self.save_config();
             }
             FrontendRequest::UpdatePlacements(placements) => {
+                let positions: Vec<_> = placements.iter().map(|(h, p)| (*h, p.pos)).collect();
+                self.mark_moved(&positions);
                 self.update_placements(placements);
                 self.save_config();
             }
@@ -432,6 +447,7 @@ impl Service {
                 port: c.port,
                 pos: c.pos,
                 monitor: c.monitor,
+                pos_changed: c.pos_changed,
                 active: s.active,
                 enter_hook: c.cmd,
                 leave_hook: c.leave_cmd,
@@ -551,6 +567,15 @@ impl Service {
                     self.broadcast_client(handle);
                 }
             }
+            EmulationEvent::Placed {
+                fingerprint,
+                pos,
+                changed,
+            } => {
+                if let Some(handle) = self.client_manager.only_client_of(&fingerprint) {
+                    self.follow_peer(handle, pos, changed);
+                }
+            }
         }
     }
 
@@ -580,10 +605,12 @@ impl Service {
             }
             ICaptureEvent::ClientEntered(handle) => {
                 log::info!("entering client {handle} ...");
+                self.entered = Some(handle);
                 self.spawn_hook_command(handle, HookKind::Enter);
             }
             ICaptureEvent::ClientLeft(handle) => {
                 log::info!("leaving client {handle} ...");
+                self.entered = None;
                 self.spawn_hook_command(handle, HookKind::Leave);
             }
         }
@@ -902,6 +929,66 @@ impl Service {
         self.broadcast_client(handle);
     }
 
+    /// Note which clients the user is about to move to another side, so that
+    /// they learn of it and place this device on the opposite one.
+    fn mark_moved(&self, positions: &[(ClientHandle, Position)]) {
+        for &(handle, pos) in positions {
+            let moved = self.client_manager.get_placement(handle);
+            if moved.is_none_or(|placement| placement.pos == pos) {
+                continue;
+            }
+            let previous = self.client_manager.pos_changed(handle).unwrap_or_default();
+            let now = SystemTime::now().duration_since(UNIX_EPOCH);
+            let now = now.map_or(0, |time| time.as_millis() as u64);
+            self.client_manager
+                .set_pos_changed(handle, next_change(previous, now));
+            if self.client_manager.active_clients().contains(&handle) {
+                self.capture.connect(handle);
+            }
+        }
+    }
+
+    /// The peer has this device at `peer_pos`: place it on the opposite side,
+    /// unless its position was changed here later.
+    fn follow_peer(
+        &mut self,
+        handle: ClientHandle,
+        peer_pos: lan_mouse_proto::Position,
+        changed: u64,
+    ) {
+        // Moving the client releases the cursor. Peers repeat their position,
+        // so this is made up for as soon as the cursor is back.
+        if self.entered == Some(handle) {
+            return;
+        }
+        let Some(current) = self.client_manager.get_placement(handle) else {
+            return;
+        };
+        let known = self.client_manager.pos_changed(handle).unwrap_or_default();
+        if changed <= known || changed > MAX_CHANGE {
+            return;
+        }
+        self.client_manager.set_pos_changed(handle, changed);
+        let pos = to_ipc_pos(peer_pos).opposite();
+        if pos != current.pos {
+            log::info!("client {handle} moved this device to its {peer_pos}: now at the {pos}");
+            let placement = Placement {
+                pos,
+                monitor: current.monitor.clone(),
+            };
+            // KNOWN LIMIT: a client that has to make room is not told, its own
+            // device keeps the old side until it is moved there or here. Passing
+            // it on could go around in circles between three devices with layouts
+            // that contradict each other. That needs one layout shared by all.
+            let other = self.active_client_at(&placement, Some(handle));
+            let is_active = self.client_manager.active_clients().contains(&handle);
+            let mut placements = vec![(handle, placement)];
+            placements.extend(other.filter(|_| is_active).map(|other| (other, current)));
+            self.update_placements(placements);
+        }
+        self.save_config();
+    }
+
     fn update_placements(&mut self, placements: Vec<(ClientHandle, Placement)>) {
         // Free all edges before occupying any of them, so that clients can
         // take each other's place.
@@ -965,14 +1052,29 @@ impl Service {
         self.broadcast_client(handle);
     }
 
-    fn handle_identity_event(&mut self, event: PeerIdentityEvent) {
+    fn handle_peer_event(&mut self, event: PeerEvent) {
         match event {
-            PeerIdentityEvent::Pinned(handle) => {
+            PeerEvent::Pinned(handle) => {
                 self.last_rejection.remove(&handle);
                 self.save_config();
                 self.broadcast_client(handle);
             }
-            PeerIdentityEvent::Rejected {
+            PeerEvent::Placed {
+                handle,
+                pos,
+                changed,
+            } => {
+                let fingerprint = self
+                    .client_manager
+                    .get_state(handle)
+                    .and_then(|(c, _)| c.fingerprint);
+                if fingerprint.and_then(|fp| self.client_manager.only_client_of(&fp))
+                    == Some(handle)
+                {
+                    self.follow_peer(handle, pos, changed);
+                }
+            }
+            PeerEvent::Rejected {
                 handle,
                 expected,
                 received,
@@ -1226,6 +1328,14 @@ mod hook_tests {
 #[cfg(test)]
 mod placement_tests {
     use super::*;
+
+    #[test]
+    fn change_is_later_than_the_previous_one() {
+        assert_eq!(next_change(0, 1000), 1000);
+        // the clock of the other device is ahead
+        assert_eq!(next_change(5000, 1000), 5001);
+        assert_eq!(next_change(u64::MAX, 1000), MAX_CHANGE);
+    }
 
     #[test]
     fn clients_share_a_side_at_different_monitors() {

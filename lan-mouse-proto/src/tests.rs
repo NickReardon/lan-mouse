@@ -94,6 +94,13 @@ fn golden() -> Vec<(ProtoEvent, Vec<u8>)> {
             },
             vec![11, b'd', b'e', b'a', b'd', b'b', b'e', b'e', b'f'],
         ),
+        (
+            ProtoEvent::Placed {
+                pos: Position::Top,
+                changed: 0x0102_0304_0506_0708,
+            },
+            vec![12, 2, 1, 2, 3, 4, 5, 6, 7, 8],
+        ),
     ]
 }
 
@@ -159,6 +166,10 @@ fn round_trip_edge_values() {
         ProtoEvent::Leave(u32::MAX, None),
         ProtoEvent::Ack(0),
         ProtoEvent::Hello { commit: [0xff; 8] },
+        ProtoEvent::Placed {
+            pos: Position::Bottom,
+            changed: u64::MAX,
+        },
     ];
     for event in events {
         let bytes = encode(event);
@@ -188,7 +199,7 @@ fn round_trip_preserves_float_bits() {
 #[test]
 fn rejects_unknown_event_type() {
     assert!(matches!(
-        decode(&[12]),
+        decode(&[13]),
         Err(ProtocolError::InvalidEventId(_))
     ));
     assert!(matches!(

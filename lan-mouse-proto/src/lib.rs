@@ -74,6 +74,15 @@ pub enum ProtoEvent {
     /// side of v0.11.0 drops the connection on unknown event types,
     /// while its connect side skips them.
     Hello { commit: [u8; 8] },
+    /// Where the receiver is placed relative to the sender, so that it can
+    /// place the sender on the opposite side. Repeated while connected.
+    ///
+    /// `changed` orders the changes made on both ends: milliseconds since the
+    /// unix epoch, or later than the previous change if a clock is behind.
+    ///
+    /// Like [`ProtoEvent::Hello`], the connect side must not send this to
+    /// peers that did not send a `Hello`.
+    Placed { pos: Position, changed: u64 },
 }
 
 impl Display for ProtoEvent {
@@ -95,6 +104,7 @@ impl Display for ProtoEvent {
                 let s = std::str::from_utf8(commit).unwrap_or("????????");
                 write!(f, "Hello({s})")
             }
+            ProtoEvent::Placed { pos, changed } => write!(f, "Placed({pos}, {changed})"),
         }
     }
 }
@@ -114,6 +124,7 @@ pub enum EventType {
     Leave,
     Ack,
     Hello,
+    Placed,
 }
 
 impl ProtoEvent {
@@ -137,6 +148,7 @@ impl ProtoEvent {
             ProtoEvent::Leave(..) => EventType::Leave,
             ProtoEvent::Ack(_) => EventType::Ack,
             ProtoEvent::Hello { .. } => EventType::Hello,
+            ProtoEvent::Placed { .. } => EventType::Placed,
         }
     }
 }
@@ -204,6 +216,10 @@ impl TryFrom<[u8; MAX_EVENT_SIZE]> for ProtoEvent {
                 }
                 Ok(Self::Hello { commit })
             }
+            EventType::Placed => Ok(Self::Placed {
+                pos: decode_u8(&mut buf)?.try_into()?,
+                changed: decode_u64(&mut buf)?,
+            }),
         }
     }
 }
@@ -279,6 +295,10 @@ impl From<ProtoEvent> for ([u8; MAX_EVENT_SIZE], usize) {
                         encode_u8(buf, len, *b);
                     }
                 }
+                ProtoEvent::Placed { pos, changed } => {
+                    encode_u8(buf, len, pos as u8);
+                    encode_u64(buf, len, changed);
+                }
             }
         }
         (buf, len)
@@ -300,6 +320,7 @@ macro_rules! decode_impl {
 decode_impl!(u8);
 decode_impl!(u16);
 decode_impl!(u32);
+decode_impl!(u64);
 decode_impl!(i32);
 decode_impl!(f64);
 
@@ -321,6 +342,7 @@ macro_rules! encode_impl {
 encode_impl!(u8);
 encode_impl!(u16);
 encode_impl!(u32);
+encode_impl!(u64);
 encode_impl!(i32);
 encode_impl!(f64);
 

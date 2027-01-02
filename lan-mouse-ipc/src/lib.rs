@@ -212,6 +212,11 @@ pub struct ClientConfig {
     /// monitor whose edge leads to the client
     #[serde(default)]
     pub monitor: MonitorChoice,
+    /// when `pos` was last changed on this device or the client, in
+    /// milliseconds since the unix epoch, 0 if never. The later change wins
+    /// when they disagree.
+    #[serde(default)]
+    pub pos_changed: u64,
     /// enter hook
     pub cmd: Option<String>,
     /// leave hook
@@ -230,6 +235,7 @@ impl Default for ClientConfig {
             fix_ips: Default::default(),
             pos: Default::default(),
             monitor: Default::default(),
+            pos_changed: 0,
             cmd: None,
             leave_cmd: None,
             fingerprint: None,
