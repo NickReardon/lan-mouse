@@ -9,6 +9,7 @@ use gtk::{Button, CompositeTemplate, Entry, Image, Label, ListBox, gdk, gio, gli
 
 use lan_mouse_ipc::{ClientHandle, DEFAULT_PORT, FrontendRequestWriter};
 
+use crate::arrangement::Arrangement;
 use crate::authorization_window::AuthorizationWindow;
 
 #[derive(CompositeTemplate, Default)]
@@ -22,6 +23,10 @@ pub struct Window {
     pub port_edit_apply: TemplateChild<Button>,
     #[template_child]
     pub port_edit_cancel: TemplateChild<Button>,
+    #[template_child]
+    pub arrangement_group: TemplateChild<PreferencesGroup>,
+    #[template_child]
+    pub arrangement: TemplateChild<Arrangement>,
     #[template_child]
     pub client_list: TemplateChild<ListBox>,
     #[template_child]
@@ -67,6 +72,7 @@ impl ObjectSubclass for Window {
     type ParentType = adw::ApplicationWindow;
 
     fn class_init(klass: &mut Self::Class) {
+        Arrangement::ensure_type();
         klass.bind_template();
         klass.bind_template_callbacks();
     }
@@ -209,6 +215,7 @@ impl ObjectImpl for Window {
         self.set_port(DEFAULT_PORT);
         let obj = self.obj();
         obj.setup_icon();
+        obj.setup_arrangement();
         obj.setup_clients();
         obj.setup_authorized();
     }

@@ -413,6 +413,12 @@ under the "Incoming Connections" section.
 The fingerprint for authorization can be found under the general section of your *local* device.
 It is of the form "aa:bb:cc:..."
 
+The "Arrangement" section shows where your devices are. Drag a device to the
+left, right, top or bottom of this device, or select it with <kbd>Tab</kbd> and
+press an arrow key. Moving it to an edge that is taken swaps the two devices.
+The arrangement applies to this device only: to also control it *from* the other
+device, set the opposite edge there.
+
 Authorized devices can be persisted using the configuration file (see [Configuration](#configuration)).
 
 The other direction is pinned automatically: the first time you connect to a

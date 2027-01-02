@@ -16,8 +16,11 @@ use lan_mouse_ipc::{
 };
 
 use crate::{
-    authorization_window::AuthorizationWindow, fingerprint_window::FingerprintWindow,
-    key_object::KeyObject, key_row::KeyRow,
+    arrangement::{self, Arrangement},
+    authorization_window::AuthorizationWindow,
+    fingerprint_window::FingerprintWindow,
+    key_object::KeyObject,
+    key_row::KeyRow,
 };
 
 use super::{client_object::ClientObject, client_row::ClientRow};
@@ -114,6 +117,23 @@ impl Window {
                 }
             ),
         )
+    }
+
+    fn setup_arrangement(&self) {
+        self.imp().arrangement.connect_closure(
+            "request-move",
+            false,
+            closure_local!(
+                #[weak(rename_to = window)]
+                self,
+                move |_: Arrangement, handle: ClientHandle, edge: String| {
+                    match edge.parse() {
+                        Ok(edge) => window.request_move(handle, edge),
+                        Err(e) => log::error!("{e}"),
+                    }
+                }
+            ),
+        );
     }
 
     fn setup_clients(&self) {
@@ -246,10 +266,7 @@ impl Window {
                                         2 => Position::Top,
                                         _ => Position::Bottom,
                                     };
-                                    window.request(FrontendRequest::UpdatePosition(
-                                        client.handle(),
-                                        position,
-                                    ));
+                                    window.request_move(client.handle(), position);
                                 }
                             }
                         ),
@@ -310,6 +327,40 @@ impl Window {
         self.clients().append(&client);
         self.update_placeholder_visibility();
         self.update_dns_state(handle, !state.ips.is_empty());
+        self.update_arrangement();
+    }
+
+    fn devices(&self) -> Vec<arrangement::Device> {
+        self.clients()
+            .iter::<ClientObject>()
+            .filter_map(|client| client.ok())
+            .map(|client| arrangement::Device {
+                handle: client.handle(),
+                name: client.hostname().filter(|name| !name.is_empty()),
+                pos: client.position().parse().unwrap_or_default(),
+                active: client.active(),
+            })
+            .collect()
+    }
+
+    fn update_arrangement(&self) {
+        let devices = self.devices();
+        self.imp()
+            .arrangement_group
+            .set_visible(!devices.is_empty());
+        self.imp().arrangement.set_devices(devices);
+    }
+
+    /// Put a client on an edge, moving clients that are already there out of
+    /// the way.
+    fn request_move(&self, handle: ClientHandle, edge: Position) {
+        match arrangement::plan_move(&self.devices(), handle, edge) {
+            Some(moves) if moves.is_empty() => {}
+            Some(moves) => self.request(FrontendRequest::UpdatePositions(moves)),
+            // More clients than edges: the daemon deactivates the client that
+            // is at this edge.
+            None => self.request(FrontendRequest::UpdatePosition(handle, edge)),
+        }
     }
 
     pub(super) fn update_client_list(
@@ -324,6 +375,19 @@ impl Window {
                 self.new_client(handle, client, state);
             }
         }
+        self.update_arrangement();
+    }
+
+    /// Apply a change of a single client.
+    pub(super) fn update_client(
+        &self,
+        handle: ClientHandle,
+        client: ClientConfig,
+        state: ClientState,
+    ) {
+        self.update_client_config(handle, client);
+        self.update_client_state(handle, state);
+        self.update_arrangement();
     }
 
     pub(super) fn update_port(&self, port: u16, msg: Option<String>) {
@@ -349,9 +413,10 @@ impl Window {
         if self.clients().n_items() == 0 {
             self.update_placeholder_visibility();
         }
+        self.update_arrangement();
     }
 
-    pub(super) fn update_client_config(&self, handle: ClientHandle, client: ClientConfig) {
+    fn update_client_config(&self, handle: ClientHandle, client: ClientConfig) {
         let Some(row) = self.row_for_handle(handle) else {
             log::warn!("could not find row for handle {handle}");
             return;
@@ -371,7 +436,7 @@ impl Window {
         row.set_fingerprint(client.fingerprint);
     }
 
-    pub(super) fn update_client_state(&self, handle: ClientHandle, state: ClientState) {
+    fn update_client_state(&self, handle: ClientHandle, state: ClientState) {
         let Some(row) = self.row_for_handle(handle) else {
             log::warn!("could not find row for handle {handle}");
             return;

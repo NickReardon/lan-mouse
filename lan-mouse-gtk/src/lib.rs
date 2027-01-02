@@ -1,3 +1,4 @@
+mod arrangement;
 mod authorization_window;
 mod client_object;
 mod client_row;
@@ -475,8 +476,7 @@ fn build_ui(
                     }
                     FrontendEvent::Deleted(client) => window.delete_client(client),
                     FrontendEvent::State(handle, config, state) => {
-                        window.update_client_config(handle, config);
-                        window.update_client_state(handle, state);
+                        window.update_client(handle, config, state);
                     }
                     FrontendEvent::NoSuchClient(_) => {}
                     FrontendEvent::Error(e) => window.show_toast(e.as_str()),
