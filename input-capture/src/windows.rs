@@ -9,6 +9,7 @@ use tokio::sync::mpsc::{Receiver, channel};
 
 use super::{Capture, CaptureError, CaptureEvent, ScreenEdge};
 
+mod edge_light;
 mod event_thread;
 
 pub(crate) use event_thread::monitors;
@@ -26,6 +27,10 @@ impl Capture for WindowsInputCapture {
 
     fn set_edge_resistance(&mut self, distance: f64) {
         self.event_thread.set_edge_resistance(distance);
+    }
+
+    fn confirm_crossing(&mut self) {
+        self.event_thread.confirm_crossing();
     }
 
     async fn create(&mut self, edge: ScreenEdge) -> Result<(), CaptureError> {

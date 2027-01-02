@@ -253,6 +253,11 @@ impl InputCapture {
         self.capture.set_edge_resistance(f64::from(distance));
     }
 
+    /// Report that the client behind the active capture has answered.
+    pub fn confirm_crossing(&mut self) {
+        self.capture.confirm_crossing();
+    }
+
     pub fn active_pos(&self) -> Option<ScreenEdge> {
         self.active
     }
@@ -429,6 +434,10 @@ trait Capture: Stream<Item = Result<(ScreenEdge, CaptureEvent), CaptureError>> +
     /// Set how many pixels the cursor has to be pushed past an edge to cross
     /// it. Backends that can't measure the push cross immediately.
     fn set_edge_resistance(&mut self, _distance: f64) {}
+
+    /// The client of the active capture is there, so the cursor did cross.
+    /// Backends can show this to the user. Repeated calls are ignored.
+    fn confirm_crossing(&mut self) {}
 
     /// create a new client with the given id
     async fn create(&mut self, edge: ScreenEdge) -> Result<(), CaptureError>;

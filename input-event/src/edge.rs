@@ -67,7 +67,7 @@ impl Rect {
 }
 
 /// Time without a push after which [`Resistance`] starts over.
-const PUSH_WINDOW_MS: u32 = 250;
+pub const PUSH_WINDOW_MS: u32 = 250;
 
 /// Holds the cursor back at an edge until it was pushed far enough past it.
 #[derive(Clone, Copy, Debug, Default)]
@@ -93,15 +93,15 @@ impl Resistance {
     }
 
     /// Add a motion past `edge` that is held back at `from` instead of reaching
-    /// `curr`. `time` is in milliseconds and may wrap around. Returns whether
-    /// the push is now far enough to cross.
+    /// `curr`. `time` is in milliseconds and may wrap around. Returns the
+    /// part of the needed push that is done, which is 1 when it crosses.
     pub fn push(
         &mut self,
         edge: (Edge, Attachment),
         from: Rect,
         curr: (f64, f64),
         time: u32,
-    ) -> bool {
+    ) -> f64 {
         let held = from.clamp(curr);
         let motion = match edge.0 {
             Edge::Left | Edge::Right => (curr.0 - held.0).abs(),
@@ -118,7 +118,18 @@ impl Resistance {
             distance,
             time,
         });
-        crosses
+        if crosses {
+            1.0
+        } else {
+            distance / self.distance
+        }
+    }
+
+    /// The part of the needed push that is done at `time`.
+    pub fn progress(&self, time: u32) -> f64 {
+        self.push
+            .filter(|p| time.wrapping_sub(p.time) <= PUSH_WINDOW_MS)
+            .map_or(0.0, |p| p.distance / self.distance)
     }
 
     /// Start over, e.g. after the cursor was placed somewhere else.
@@ -241,6 +252,29 @@ pub fn crossed(
                     && monitors.iter().all(|m| m.rect.is_past(edge, curr))
             })
         })
+}
+
+/// Index of the closest edge that the cursor can cross from `at`, if it is at
+/// most `share` of the shorter side of the monitor away.
+pub fn near(
+    monitors: &[Monitor],
+    edges: &[(Edge, Attachment)],
+    at: (f64, f64),
+    share: f64,
+) -> Option<usize> {
+    let rect = monitors.iter().find(|m| m.rect.contains(at))?.rect;
+    let limit = share * (rect.right - rect.left).min(rect.bottom - rect.top);
+    [
+        (at.0 - rect.left, (rect.left - 1.0, at.1)),
+        (rect.right - 1.0 - at.0, (rect.right, at.1)),
+        (at.1 - rect.top, (at.0, rect.top - 1.0)),
+        (rect.bottom - 1.0 - at.1, (at.0, rect.bottom)),
+    ]
+    .into_iter()
+    .filter(|&(distance, _)| distance <= limit)
+    .filter_map(|(distance, past)| Some((distance, crossed(monitors, edges, at, past)?)))
+    .min_by(|a, b| a.0.total_cmp(&b.0))
+    .map(|(_, i)| i)
 }
 
 /// The previous cursor position to compare the next one with, after moving from
@@ -538,16 +572,42 @@ mod tests {
         assert_eq!(crossed(&monitors, &edges, prev, (41., -9.)), Some(0));
     }
 
+    #[test]
+    fn near_finds_edges_that_can_be_crossed() {
+        let monitors = side_by_side();
+        let edges = [(Edge::Top, on("main")), (Edge::Left, on("side"))];
+        // 1% is 21.6 px on the primary monitor and 14.4 px on the other
+        let near = |x: f64, y: f64| near(&monitors, &edges, (x, y), 0.01);
+        assert_eq!(near(100., 21.), Some(0));
+        assert_eq!(near(100., 22.), None);
+        assert_eq!(near(-2550., 700.), Some(1));
+        // no client above the other monitor, and no crossing between them
+        assert_eq!(near(-100., 0.), None);
+        assert_eq!(near(0., 700.), None);
+        // outside of every monitor
+        assert_eq!(near(100., -5.), None);
+    }
+
+    #[test]
+    fn near_prefers_the_closer_edge_in_a_corner() {
+        let monitors = side_by_side();
+        let edges = [(Edge::Top, on("side")), (Edge::Left, on("side"))];
+        let near = |x: f64, y: f64| near(&monitors, &edges, (x, y), 0.01);
+        assert_eq!(near(-2558., 5.), Some(1));
+        assert_eq!(near(-2550., 1.), Some(0));
+    }
+
     fn push_right(resistance: &mut Resistance, pixels: f64, time: u32) -> bool {
         let main = side_by_side()[MAIN].rect;
         let curr = (main.right - 1. + pixels, 100.);
-        resistance.push((Edge::Right, Attachment::Auto), main, curr, time)
+        resistance.push((Edge::Right, Attachment::Auto), main, curr, time) >= 1.0
     }
 
     #[test]
     fn crossing_takes_the_configured_push() {
         let mut resistance = Resistance::new(50.);
         assert!(!push_right(&mut resistance, 30., 0));
+        assert_eq!(resistance.progress(10), 0.6);
         assert!(!push_right(&mut resistance, 19., 10));
         assert!(push_right(&mut resistance, 1., 20));
         // the next crossing starts over
@@ -564,6 +624,8 @@ mod tests {
         // the time wraps around in between
         assert!(!push_right(&mut resistance, 30., u32::MAX - 100));
         assert!(!push_right(&mut resistance, 10., 149));
+        assert_eq!(resistance.progress(399), 0.8);
+        assert_eq!(resistance.progress(400), 0.0);
         assert!(!push_right(&mut resistance, 40., 400));
         assert!(push_right(&mut resistance, 10., 650));
     }
@@ -574,7 +636,7 @@ mod tests {
         let main = side_by_side()[MAIN].rect;
         assert!(!push_right(&mut resistance, 40., 0));
         let up = (Edge::Top, Attachment::Auto);
-        assert!(!resistance.push(up, main, (100., -40.), 10));
+        assert!(resistance.push(up, main, (100., -40.), 10) < 1.0);
     }
 
     #[test]
@@ -584,7 +646,7 @@ mod tests {
         let edge = (Edge::Right, Attachment::Auto);
         for i in 0..40 {
             let curr = (main.right, 100. + f64::from(i) * 20.);
-            assert!(!resistance.push(edge, main, curr, i as u32));
+            assert!(resistance.push(edge, main, curr, i as u32) < 1.0);
         }
     }
 
