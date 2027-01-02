@@ -247,6 +247,12 @@ impl InputCapture {
         }
     }
 
+    /// Set how many pixels the cursor has to be pushed past an edge to cross
+    /// it, where 0 crosses immediately. Only the Windows backend supports this.
+    pub fn set_edge_resistance(&mut self, distance: u32) {
+        self.capture.set_edge_resistance(f64::from(distance));
+    }
+
     pub fn active_pos(&self) -> Option<ScreenEdge> {
         self.active
     }
@@ -419,6 +425,10 @@ trait Capture: Stream<Item = Result<(ScreenEdge, CaptureEvent), CaptureError>> +
     fn supports_monitors(&self) -> bool {
         false
     }
+
+    /// Set how many pixels the cursor has to be pushed past an edge to cross
+    /// it. Backends that can't measure the push cross immediately.
+    fn set_edge_resistance(&mut self, _distance: f64) {}
 
     /// create a new client with the given id
     async fn create(&mut self, edge: ScreenEdge) -> Result<(), CaptureError>;

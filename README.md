@@ -550,6 +550,11 @@ To create this file you can copy the following example config:
 # configure release bind
 release_bind = [ "KeyA", "KeyS", "KeyD", "KeyF" ]
 
+# optional distance in pixels that the cursor has to be pushed past the edge of
+# the screen to cross to another device (Windows only, defaults to 50). It starts
+# over after 250 ms without pushing. 0 crosses immediately.
+# edge_resistance = 50
+
 # optional port (defaults to 4242)
 port = 4242
 
